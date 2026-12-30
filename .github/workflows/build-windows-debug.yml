@@ -30,17 +30,25 @@ jobs:
           Invoke-WebRequest -Uri $url -OutFile $zipPath
           Expand-Archive -Path $zipPath -DestinationPath $destDir -Force
 
-      - name: Copy VC++ Runtime DLLs for OCR
+      - name: Download and Extract VC++ Runtime DLLs
         shell: pwsh
         run: |
-          $vcRedistPath = Get-ChildItem -Directory -Path "C:\Program Files\Microsoft Visual Studio\2022\*\VC\Redist\MSVC\14.*" | Sort-Object Name -Descending | Select-Object -First 1
-          $dllSource = Join-Path $vcRedistPath.FullName "x64\Microsoft.VC143.CRT"
+          $nugetUrl = "https://www.nuget.org/api/v2/package/Microsoft.VC143.CRT/14.40.33807"
+          $nupkgPath = "src-tauri\target\vcrt.nupkg"
+          $extractDir = "src-tauri\target\vcrt-extract"
+          New-Item -ItemType Directory -Force -Path "src-tauri\target" | Out-Null
+          Invoke-WebRequest -Uri $nugetUrl -OutFile $nupkgPath
+          Expand-Archive -Path $nupkgPath -DestinationPath $extractDir -Force
+          
+          $dlls = Get-ChildItem -Path $extractDir -Recurse -Filter "*.dll" | Where-Object { $_.FullName -match "x64" -and $_.Name -match "^(msvcp140|vcruntime140)" }
+          
           $targetDir = "src-tauri\target\vclibs-ocr"
           New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
-          Copy-Item -Path "$dllSource\msvcp140.dll" -Destination $targetDir -Force
-          Copy-Item -Path "$dllSource\vcruntime140.dll" -Destination $targetDir -Force
-          Copy-Item -Path "$dllSource\vcruntime140_1.dll" -Destination $targetDir -Force
-          Write-Host "Copied VC++ DLLs to $targetDir"
+          foreach ($dll in $dlls) {
+            Copy-Item -Path $dll.FullName -Destination $targetDir -Force
+          }
+          
+          Write-Host "Copied DLLs:"
           Get-ChildItem $targetDir
 
       - name: Build Tauri app (debug)

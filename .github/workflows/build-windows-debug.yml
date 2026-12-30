@@ -30,27 +30,36 @@ jobs:
           Invoke-WebRequest -Uri $url -OutFile $zipPath
           Expand-Archive -Path $zipPath -DestinationPath $destDir -Force
 
-      - name: Download and Extract VC++ Runtime DLLs
+      - name: Copy VC++ Runtime DLLs from Build Tools
         shell: pwsh
         run: |
-          $nugetUrl = "https://www.nuget.org/api/v2/package/Microsoft.VC143.CRT/14.40.33807"
-          $nupkgPath = "src-tauri\target\vcrt.nupkg"
-          $extractDir = "src-tauri\target\vcrt-extract"
-          New-Item -ItemType Directory -Force -Path "src-tauri\target" | Out-Null
-          Invoke-WebRequest -Uri $nugetUrl -OutFile $nupkgPath
-          Expand-Archive -Path $nupkgPath -DestinationPath $extractDir -Force
-          
-          $dlls = Get-ChildItem -Path $extractDir -Recurse -Filter "*.dll" | Where-Object { $_.FullName -match "x64" -and $_.Name -match "^(msvcp140|vcruntime140)" }
-          
+          # Buscar el directorio VC\Redist\MSVC más reciente en Build Tools
+          $redistRoot = "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Redist\MSVC"
+          $vcRedistPath = Get-ChildItem -Directory -Path $redistRoot -ErrorAction SilentlyContinue |
+            Sort-Object { [version]$_.Name } -Descending |
+            Select-Object -First 1
+
+          if (-not $vcRedistPath) {
+            Write-Error "No se encontró VC\Redist\MSVC en $redistRoot"
+            exit 1
+          }
+
+          $dllSource = Join-Path $vcRedistPath.FullName "x64\Microsoft.VC143.CRT"
+          if (-not (Test-Path $dllSource)) {
+            Write-Error "No se encontró $dllSource"
+            exit 1
+          }
+
           $targetDir = "src-tauri\target\vclibs-ocr"
           New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
-          foreach ($dll in $dlls) {
-            Copy-Item -Path $dll.FullName -Destination $targetDir -Force
-          }
-          
-          Write-Host "Copied DLLs:"
-          Get-ChildItem $targetDir
 
+          foreach ($dll in @("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")) {
+            Copy-Item -Path (Join-Path $dllSource $dll) -Destination $targetDir -Force
+          }
+
+          Write-Host "Copiado a $targetDir :"
+          Get-ChildItem $targetDir
+          
       - name: Build Tauri app (debug)
         run: npm run tauri build -- --debug
 

@@ -20,7 +20,6 @@ jobs:
       - name: Install frontend dependencies
         run: npm install
 
-      # NUEVO PASO: descargar y descomprimir ONNX Runtime en la ruta que espera preparar-ocr.mjs
       - name: Download ONNX Runtime
         shell: pwsh
         run: |
@@ -30,6 +29,19 @@ jobs:
           New-Item -ItemType Directory -Force -Path $destDir | Out-Null
           Invoke-WebRequest -Uri $url -OutFile $zipPath
           Expand-Archive -Path $zipPath -DestinationPath $destDir -Force
+
+      - name: Copy VC++ Runtime DLLs for OCR
+        shell: pwsh
+        run: |
+          $vcRedistPath = Get-ChildItem -Directory -Path "C:\Program Files\Microsoft Visual Studio\2022\*\VC\Redist\MSVC\14.*" | Sort-Object Name -Descending | Select-Object -First 1
+          $dllSource = Join-Path $vcRedistPath.FullName "x64\Microsoft.VC143.CRT"
+          $targetDir = "src-tauri\target\vclibs-ocr"
+          New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
+          Copy-Item -Path "$dllSource\msvcp140.dll" -Destination $targetDir -Force
+          Copy-Item -Path "$dllSource\vcruntime140.dll" -Destination $targetDir -Force
+          Copy-Item -Path "$dllSource\vcruntime140_1.dll" -Destination $targetDir -Force
+          Write-Host "Copied VC++ DLLs to $targetDir"
+          Get-ChildItem $targetDir
 
       - name: Build Tauri app (debug)
         run: npm run tauri build -- --debug

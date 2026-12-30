@@ -20,6 +20,17 @@ jobs:
       - name: Install frontend dependencies
         run: npm install
 
+      # NUEVO PASO: descargar y descomprimir ONNX Runtime en la ruta que espera preparar-ocr.mjs
+      - name: Download ONNX Runtime
+        shell: pwsh
+        run: |
+          $url = "https://github.com/microsoft/onnxruntime/releases/download/v1.31.0/onnxruntime-win-x64-1.31.0.zip"
+          $zipPath = "src-tauri/target/onnxruntime-oficial/onnxruntime-win-x64-1.31.0.zip"
+          $destDir = "src-tauri/target/onnxruntime-oficial"
+          New-Item -ItemType Directory -Force -Path $destDir | Out-Null
+          Invoke-WebRequest -Uri $url -OutFile $zipPath
+          Expand-Archive -Path $zipPath -DestinationPath $destDir -Force
+
       - name: Build Tauri app (debug)
         run: npm run tauri build -- --debug
 

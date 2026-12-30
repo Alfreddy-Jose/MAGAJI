@@ -30,19 +30,31 @@ jobs:
           Invoke-WebRequest -Uri $url -OutFile $zipPath
           Expand-Archive -Path $zipPath -DestinationPath $destDir -Force
 
-      - name: Copy VC++ Runtime DLLs from Build Tools
+      - name: Copy VC++ Runtime DLLs for OCR
         shell: pwsh
         run: |
-          # Buscar el directorio VC\Redist\MSVC más reciente en Build Tools
-          $redistRoot = "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Redist\MSVC"
-          $vcRedistPath = Get-ChildItem -Directory -Path $redistRoot -ErrorAction SilentlyContinue |
-            Sort-Object { [version]$_.Name } -Descending |
-            Select-Object -First 1
+          # Usar vswhere para localizar la instalación de Visual Studio que contiene herramientas VC++
+          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 
-          if (-not $vcRedistPath) {
-            Write-Error "No se encontró VC\Redist\MSVC en $redistRoot"
+          if ([string]::IsNullOrEmpty($vsPath)) {
+            Write-Error "vswhere no encontró una instalación de Visual Studio con herramientas VC++"
             exit 1
           }
+
+          Write-Host "Ruta de Visual Studio: $vsPath"
+
+          # Localizar el directorio VC\Redist\MSVC
+          $redistRoot = Join-Path $vsPath "VC\Redist\MSVC"
+          if (-not (Test-Path $redistRoot)) {
+            Write-Error "No se encontró $redistRoot"
+            exit 1
+          }
+
+          # Seleccionar el directorio de versión más reciente
+          $vcRedistPath = Get-ChildItem -Directory -Path $redistRoot |
+            Sort-Object { [version]$_.Name } -Descending |
+            Select-Object -First 1
 
           $dllSource = Join-Path $vcRedistPath.FullName "x64\Microsoft.VC143.CRT"
           if (-not (Test-Path $dllSource)) {
@@ -50,6 +62,7 @@ jobs:
             exit 1
           }
 
+          # Copiar a la ruta esperada por el script
           $targetDir = "src-tauri\target\vclibs-ocr"
           New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
 
@@ -58,8 +71,7 @@ jobs:
           }
 
           Write-Host "Copiado a $targetDir :"
-          Get-ChildItem $targetDir
-          
+          Get-ChildItem $targetDir    
       - name: Build Tauri app (debug)
         run: npm run tauri build -- --debug
 

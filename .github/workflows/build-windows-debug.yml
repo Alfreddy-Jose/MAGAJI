@@ -30,7 +30,7 @@ jobs:
           Invoke-WebRequest -Uri $url -OutFile $zipPath
           Expand-Archive -Path $zipPath -DestinationPath $destDir -Force
 
-            - name: Copy VC++ Runtime DLLs for OCR
+      - name: Copy VC++ Runtime DLLs for OCR
         shell: pwsh
         run: |
           $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"

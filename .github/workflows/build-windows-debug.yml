@@ -30,7 +30,7 @@ jobs:
           Invoke-WebRequest -Uri $url -OutFile $zipPath
           Expand-Archive -Path $zipPath -DestinationPath $destDir -Force
 
-      - name: Copy VC++ Runtime DLLs for OCR
+            - name: Copy VC++ Runtime DLLs for OCR
         shell: pwsh
         run: |
           $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -49,23 +49,20 @@ jobs:
             exit 1
           }
 
-          # Tomar la última carpeta ordenando por fecha de modificación (evita el error de v145)
-          $vcRedistPath = Get-ChildItem -Directory -Path $redistRoot |
-            Sort-Object LastWriteTime -Descending |
-            Select-Object -First 1
+          # Buscar recursivamente todas las carpetas Microsoft.VC*.CRT
+          $crtDirs = Get-ChildItem -Path $redistRoot -Recurse -Directory -Filter "Microsoft.VC*.CRT"
 
-          Write-Host "Carpeta redist: $($vcRedistPath.FullName)"
-
-          # Buscar la carpeta Microsoft.VC*.CRT dentro de x64 (sirve para VC143, VC145, etc.)
-          $crtDir = Get-ChildItem -Directory -Path (Join-Path $vcRedistPath.FullName "x64") -Filter "Microsoft.VC*.CRT" |
-            Select-Object -First 1
+          # Filtrar las que contienen msvcp140.dll (evita copiar carpetas x86 o incompletas)
+          $crtDir = $crtDirs | Where-Object { Test-Path (Join-Path $_.FullName "msvcp140.dll") } | Select-Object -First 1
 
           if (-not $crtDir) {
-            Write-Error "No se encontró Microsoft.VC*.CRT en $vcRedistPath\x64"
+            Write-Error "No se encontró ninguna carpeta Microsoft.VC*.CRT con msvcp140.dll bajo $redistRoot"
+            Write-Host "Carpetas encontradas:"
+            $crtDirs | ForEach-Object { Write-Host "  $($_.FullName)" }
             exit 1
           }
 
-          Write-Host "Carpeta CRT: $($crtDir.FullName)"
+          Write-Host "Carpeta CRT encontrada: $($crtDir.FullName)"
 
           $targetDir = "src-tauri\target\vclibs-ocr"
           New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
@@ -81,6 +78,7 @@ jobs:
 
           Write-Host "Copiado a $targetDir :"
           Get-ChildItem $targetDir
+
           
       - name: Build Tauri app (debug)
         run: npm run tauri build -- --debug

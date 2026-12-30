@@ -33,45 +33,55 @@ jobs:
       - name: Copy VC++ Runtime DLLs for OCR
         shell: pwsh
         run: |
-          # Usar vswhere para localizar la instalación de Visual Studio que contiene herramientas VC++
           $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
           $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 
           if ([string]::IsNullOrEmpty($vsPath)) {
-            Write-Error "vswhere no encontró una instalación de Visual Studio con herramientas VC++"
+            Write-Error "vswhere no encontró Visual Studio con herramientas VC++"
             exit 1
           }
 
           Write-Host "Ruta de Visual Studio: $vsPath"
 
-          # Localizar el directorio VC\Redist\MSVC
           $redistRoot = Join-Path $vsPath "VC\Redist\MSVC"
           if (-not (Test-Path $redistRoot)) {
             Write-Error "No se encontró $redistRoot"
             exit 1
           }
 
-          # Seleccionar el directorio de versión más reciente
+          # Tomar la última carpeta ordenando por fecha de modificación (evita el error de v145)
           $vcRedistPath = Get-ChildItem -Directory -Path $redistRoot |
-            Sort-Object { [version]$_.Name } -Descending |
+            Sort-Object LastWriteTime -Descending |
             Select-Object -First 1
 
-          $dllSource = Join-Path $vcRedistPath.FullName "x64\Microsoft.VC143.CRT"
-          if (-not (Test-Path $dllSource)) {
-            Write-Error "No se encontró $dllSource"
+          Write-Host "Carpeta redist: $($vcRedistPath.FullName)"
+
+          # Buscar la carpeta Microsoft.VC*.CRT dentro de x64 (sirve para VC143, VC145, etc.)
+          $crtDir = Get-ChildItem -Directory -Path (Join-Path $vcRedistPath.FullName "x64") -Filter "Microsoft.VC*.CRT" |
+            Select-Object -First 1
+
+          if (-not $crtDir) {
+            Write-Error "No se encontró Microsoft.VC*.CRT en $vcRedistPath\x64"
             exit 1
           }
 
-          # Copiar a la ruta esperada por el script
+          Write-Host "Carpeta CRT: $($crtDir.FullName)"
+
           $targetDir = "src-tauri\target\vclibs-ocr"
           New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
 
           foreach ($dll in @("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")) {
-            Copy-Item -Path (Join-Path $dllSource $dll) -Destination $targetDir -Force
+            $src = Join-Path $crtDir.FullName $dll
+            if (Test-Path $src) {
+              Copy-Item -Path $src -Destination $targetDir -Force
+            } else {
+              Write-Warning "No existe $src"
+            }
           }
 
           Write-Host "Copiado a $targetDir :"
-          Get-ChildItem $targetDir    
+          Get-ChildItem $targetDir
+          
       - name: Build Tauri app (debug)
         run: npm run tauri build -- --debug
 

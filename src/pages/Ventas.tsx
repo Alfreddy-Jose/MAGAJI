@@ -439,15 +439,29 @@ export default function Ventas({ carrito, setCarrito, descuento, setDescuento, c
       };
   };
 
-  // Imprimir → tirilla térmica 80mm por ESC/POS nativo (3nStar RPT005)
-  const imprimirFactura = () => {
+  // Imprimir → tirilla térmica 80mm por ESC/POS nativo (3nStar RPT005).
+  // La impresión ocurre siempre después de confirmar la venta en la BD y un
+  // fallo de impresora nunca debe marcar la venta como fallida.
+  const imprimirFactura = async () => {
       const datos = getDatosVentaCompletada();
-      if (datos) imprimirTicketTermico(datos);
+      if (!datos) return;
+      try {
+          await imprimirTicketTermico(datos);
+      } catch (error) {
+          console.error('La venta se guardó, pero falló la impresión:', error);
+          mostrarAlerta('La venta se guardó correctamente, pero no se pudo imprimir el ticket. Puedes reintentar desde el historial.', 'advertencia');
+      }
   };
 
-  const reimprimirFacturaHistorica = () => {
+  const reimprimirFacturaHistorica = async () => {
       const datos = getDatosVentaHistorica();
-      if (datos) imprimirTicketTermico(datos);
+      if (!datos) return;
+      try {
+          await imprimirTicketTermico(datos);
+      } catch (error) {
+          console.error('Falló la reimpresión del ticket:', error);
+          mostrarAlerta('No se pudo reimprimir el ticket. Verifica la impresora en Configuración.', 'advertencia');
+      }
   };
 
   // Guardar PDF → abre selector de formato (tirilla 80mm o factura electrónica)

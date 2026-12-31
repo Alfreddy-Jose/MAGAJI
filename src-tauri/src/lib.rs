@@ -1,5 +1,8 @@
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 
+use tauri::Manager;
+
+mod db;
 mod printing;
 mod facturas_ia;
 mod ocr;
@@ -47,13 +50,25 @@ pub fn run() {
         // Plugin de sistema de archivos (para guardar PDFs de facturas)
         .plugin(tauri_plugin_fs::init())
 
+        // Conexión SQLite única para escrituras transaccionales de ventas
+        .setup(|app| {
+            let state = db::init(app.handle()).map_err(|e| {
+                Box::new(std::io::Error::new(std::io::ErrorKind::Other, e)) as Box<dyn std::error::Error>
+            })?;
+            app.manage(state);
+            Ok(())
+        })
+
         .invoke_handler(tauri::generate_handler![
             imprimir_raw,
             listar_impresoras,
             ocr::ejecutar_rapidocr,
             facturas_ia::probar_conexion_ia,
             facturas_ia::listar_modelos_ia,
-            facturas_ia::analizar_factura_ocr_ia
+            facturas_ia::analizar_factura_ocr_ia,
+            db::registrar_venta,
+            db::anular_venta,
+            db::actualizar_venta
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

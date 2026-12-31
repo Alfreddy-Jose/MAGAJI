@@ -215,9 +215,15 @@ export default function Inventario() {
   };
 
   // Imprimir → tirilla térmica 80mm por ESC/POS nativo (3nStar RPT005)
-  const imprimirFactura = () => {
+  const imprimirFactura = async () => {
     const datos = getDatosFactura();
-    if (datos) imprimirTicketTermico(datos);
+    if (!datos) return;
+    try {
+      await imprimirTicketTermico(datos);
+    } catch (error) {
+      console.error('Falló la impresión del ticket:', error);
+      mostrarAlerta('No se pudo imprimir el ticket. Verifica la impresora en Configuración.', 'advertencia');
+    }
   };
 
   // Guardar PDF → abre selector de formato (tirilla 80mm o factura electrónica)

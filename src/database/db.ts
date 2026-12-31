@@ -843,11 +843,38 @@ export async function obtenerEstadisticasInventario() {
 // MÓDULO DE VENTAS Y CAJA
 // ==========================================
 
+/** Invoca un comando Tauri cargando el API dinámicamente (también seguro en tests). */
+async function invocarComando<T>(comando: string, args: Record<string, unknown>): Promise<T> {
+  const { invoke } = await import('@tauri-apps/api/core');
+  return invoke<T>(comando, args);
+}
+
+/**
+ * Convierte un error de un comando Rust a ErrorNegocio conservando el code
+ * (`STOCK_INSUFICIENTE`, `PRODUCTO_NO_EXISTE`, ...) y el mensaje original.
+ */
+function mapearErrorVenta(error: unknown, mensajeBase: string): ErrorNegocio {
+  if (error instanceof ErrorNegocio) return error;
+  const raw = error instanceof Error
+    ? error.message
+    : typeof error === 'string'
+      ? error
+      : String(error);
+  const coincidencia = /^([A-Z][A-Z0-9_]*):\s*([\s\S]*)$/.exec(raw.trim());
+  if (coincidencia) {
+    const [, code, mensaje] = coincidencia;
+    return new ErrorNegocio(code, mensaje.trim() || mensajeBase, { detalle: raw });
+  }
+  return new ErrorNegocio(
+    'DB_TRANSACTION_ERROR',
+    raw ? `${mensajeBase}: ${raw}` : mensajeBase,
+    { detalle: raw }
+  );
+}
+
 // Registrar una venta completa (Cabecera, Detalles y Descuento de Stock)
 export async function registrarVenta(total: number, descuento: number, cliente_id: number | null, carrito: ItemCarritoVenta[]) {
-  const db = await getDbConnection();
-
-  // ── Validaciones previas (antes de escribir nada) ──
+  // ── Validaciones previas baratas (el stock se valida dentro de la transacción Rust) ──
   if (!Array.isArray(carrito) || carrito.length === 0) {
     throw new ErrorNegocio('CARRITO_VACIO', 'No hay productos en el carrito.');
   }
@@ -855,67 +882,31 @@ export async function registrarVenta(total: number, descuento: number, cliente_i
     throw new ErrorNegocio('TOTAL_INVALIDO', 'El total de la venta no es válido.');
   }
 
-  // Verificar que cada producto exista y tenga stock suficiente. Como un mismo
-  // producto puede venir en varias líneas, sumamos por id.
-  const requerido = new Map<number, number>();
-  for (const item of carrito) {
+  const items = carrito.map((item) => {
     const id = item?.producto?.id;
     const cant = Math.trunc(Number(item?.cantidad));
     if (id == null || !Number.isFinite(cant) || cant <= 0) {
       throw new ErrorNegocio('ITEM_INVALIDO', 'Hay un producto con cantidad inválida en el carrito.');
     }
-    requerido.set(id, (requerido.get(id) ?? 0) + cant);
-  }
-  for (const [id, cant] of requerido) {
-    const rows = await db.select<{ stock: number; nombre: string }[]>(
-      'SELECT stock, nombre FROM productos WHERE id = $1', [id]
-    );
-    if (rows.length === 0) {
-      throw new ErrorNegocio('PRODUCTO_NO_EXISTE', 'Un producto del carrito ya no existe en el catálogo.');
-    }
-    if (rows[0].stock < cant) {
-      throw new ErrorNegocio(
-        'STOCK_INSUFICIENTE',
-        `Stock insuficiente de "${rows[0].nombre}": disponibles ${rows[0].stock}, se intentan vender ${cant}.`,
-        { nombre: rows[0].nombre, disponible: rows[0].stock, requerido: cant }
-      );
-    }
-  }
+    return {
+      producto_id: id,
+      cantidad: cant,
+      precio_unitario: item.producto.precio_venta,
+      subtotal: item.subtotal,
+    };
+  });
 
   try {
-    await db.execute('BEGIN TRANSACTION');
-
-    // 1. Crear la cabecera de la venta
-    const resVenta = await db.execute(
-      "INSERT INTO ventas (total, descuento, cliente_id, fecha) VALUES ($1, $2, $3, datetime('now', 'localtime'))",
-      [total, Math.max(0, descuento) || 0, cliente_id]
-    );
-
-    const venta_id = resVenta.lastInsertId;
-
-    // 2. Insertar los detalles, descontar el stock y registrar movimiento.
-    //    El UPDATE lleva guard `stock >= cantidad` como segunda línea de defensa.
-    for (const item of carrito) {
-      await db.execute(
-        'INSERT INTO venta_detalles (venta_id, producto_id, cantidad, precio_unitario, subtotal) VALUES ($1, $2, $3, $4, $5)',
-        [venta_id, item.producto.id, item.cantidad, item.producto.precio_venta, item.subtotal]
-      );
-      await db.execute(
-        'UPDATE productos SET stock = stock - $1 WHERE id = $2 AND stock >= $1',
-        [item.cantidad, item.producto.id]
-      );
-      await db.execute(
-        'INSERT INTO movimientos_inventario (producto_id, tipo, cantidad, motivo) VALUES ($1, $2, $3, $4)',
-        [item.producto.id, 'salida', item.cantidad, `Venta #${venta_id}`]
-      );
-    }
-
-    await db.execute('COMMIT');
-    return resVenta.lastInsertId ?? venta_id;
-  } catch (err) {
-    try { await db.execute('ROLLBACK'); } catch { /* ignore rollback error */ }
-    if (err instanceof ErrorNegocio) throw err;
-    throw new ErrorNegocio('DB_TRANSACTION_ERROR', 'Error registrando venta', { detalle: err instanceof Error ? err.message : String(err) });
+    return await invocarComando<number>('registrar_venta', {
+      venta: {
+        total,
+        descuento: Math.max(0, descuento) || 0,
+        cliente_id,
+        items,
+      },
+    });
+  } catch (error) {
+    throw mapearErrorVenta(error, 'Error registrando venta');
   }
 }
 
@@ -955,34 +946,10 @@ export async function obtenerDetallesDeVenta(venta_id: number): Promise<DetalleV
 
 // Anular una venta: elimina registros y restaura el stock
 export async function anularVenta(venta_id: number) {
-  const db = await getDbConnection();
-
   try {
-    await db.execute('BEGIN TRANSACTION');
-
-    const detalles = await db.select<{ producto_id: number; cantidad: number }[]>(
-      'SELECT producto_id, cantidad FROM venta_detalles WHERE venta_id = $1',
-      [venta_id]
-    );
-    for (const d of detalles) {
-      await db.execute(
-        'UPDATE productos SET stock = stock + $1 WHERE id = $2',
-        [d.cantidad, d.producto_id]
-      );
-      await db.execute(
-        'INSERT INTO movimientos_inventario (producto_id, tipo, cantidad, motivo) VALUES ($1, $2, $3, $4)',
-        [d.producto_id, 'entrada', d.cantidad, `Anulación venta #${venta_id}`]
-      );
-    }
-
-    await db.execute('DELETE FROM venta_detalles WHERE venta_id = $1', [venta_id]);
-    await db.execute('DELETE FROM ventas WHERE id = $1', [venta_id]);
-
-    await db.execute('COMMIT');
-  } catch (err) {
-    try { await db.execute('ROLLBACK'); } catch { /* ignore */ }
-    if (err instanceof ErrorNegocio) throw err;
-    throw new ErrorNegocio('DB_TRANSACTION_ERROR', 'Error anulando venta', { detalle: err instanceof Error ? err.message : String(err) });
+    await invocarComando<void>('anular_venta', { ventaId: venta_id });
+  } catch (error) {
+    throw mapearErrorVenta(error, 'Error anulando venta');
   }
 }
 
@@ -993,103 +960,23 @@ export async function actualizarVenta(
   descuento: number,
   itemsEditados: { id: number; producto_id: number; cantidad_nueva: number; cantidad_anterior: number; precio_unitario: number }[]
 ) {
-  const db = await getDbConnection();
-
-  // ── Pre-validar incrementos de cantidad contra el stock disponible ──
-  // (aumentar la cantidad de una línea retira más stock; no puede quedar negativo)
-  for (const item of itemsEditados) {
-    const extra = item.cantidad_nueva - item.cantidad_anterior; // > 0 si aumenta
-    if (item.cantidad_nueva > 0 && extra > 0) {
-      const rows = await db.select<{ stock: number; nombre: string }[]>(
-        'SELECT stock, nombre FROM productos WHERE id = $1', [item.producto_id]
-      );
-      if (rows.length === 0) {
-        throw new ErrorNegocio('PRODUCTO_NO_EXISTE', 'Un producto de la venta ya no existe en el catálogo.');
-      }
-      if (rows[0].stock < extra) {
-        throw new ErrorNegocio(
-          'STOCK_INSUFICIENTE',
-          `Stock insuficiente de "${rows[0].nombre}": disponibles ${rows[0].stock}, faltan ${extra} para el aumento.`,
-          { nombre: rows[0].nombre, disponible: rows[0].stock, requerido: extra }
-        );
-      }
-    }
-  }
-
   try {
-    await db.execute('BEGIN TRANSACTION');
-
-    for (const item of itemsEditados) {
-      const diff = item.cantidad_anterior - item.cantidad_nueva; // positivo = devolver stock, negativo = quitar más
-      const esNuevo = !item.id || item.id <= 0;
-
-      if (item.cantidad_nueva === 0) {
-        if (!esNuevo) {
-          // Item eliminado: restaurar todo el stock
-          await db.execute('DELETE FROM venta_detalles WHERE id = $1', [item.id]);
-          await db.execute('UPDATE productos SET stock = stock + $1 WHERE id = $2', [item.cantidad_anterior, item.producto_id]);
-          await db.execute(
-            'INSERT INTO movimientos_inventario (producto_id, tipo, cantidad, motivo) VALUES ($1, $2, $3, $4)',
-            [item.producto_id, 'entrada', item.cantidad_anterior, `Edición venta #${venta_id} — item eliminado`]
-          );
-        }
-      } else {
-        const nuevoSubtotal = item.cantidad_nueva * item.precio_unitario;
-        if (esNuevo) {
-          // Insertar nuevo ítem en la venta
-          await db.execute(
-            'INSERT INTO venta_detalles (venta_id, producto_id, cantidad, precio_unitario, subtotal) VALUES ($1, $2, $3, $4, $5)',
-            [venta_id, item.producto_id, item.cantidad_nueva, item.precio_unitario, nuevoSubtotal]
-          );
-          // Descontar stock
-          await db.execute('UPDATE productos SET stock = stock - $1 WHERE id = $2', [item.cantidad_nueva, item.producto_id]);
-          await db.execute(
-            'INSERT INTO movimientos_inventario (producto_id, tipo, cantidad, motivo) VALUES ($1, $2, $3, $4)',
-            [item.producto_id, 'salida', item.cantidad_nueva, `Edición venta #${venta_id} — producto agregado`]
-          );
-        } else {
-          // Cantidad o subtotal cambió
-          await db.execute(
-            'UPDATE venta_detalles SET cantidad = $1, subtotal = $2 WHERE id = $3',
-            [item.cantidad_nueva, nuevoSubtotal, item.id]
-          );
-          if (diff > 0) {
-            // Se redujo la cantidad — devolver stock
-            await db.execute('UPDATE productos SET stock = stock + $1 WHERE id = $2', [diff, item.producto_id]);
-            await db.execute(
-              'INSERT INTO movimientos_inventario (producto_id, tipo, cantidad, motivo) VALUES ($1, $2, $3, $4)',
-              [item.producto_id, 'entrada', diff, `Edición venta #${venta_id}`]
-            );
-          } else if (diff < 0) {
-            // Se aumentó la cantidad — quitar más stock
-            await db.execute('UPDATE productos SET stock = stock - $1 WHERE id = $2', [Math.abs(diff), item.producto_id]);
-            await db.execute(
-              'INSERT INTO movimientos_inventario (producto_id, tipo, cantidad, motivo) VALUES ($1, $2, $3, $4)',
-              [item.producto_id, 'salida', Math.abs(diff), `Edición venta #${venta_id}`]
-            );
-          }
-        }
-      }
-    }
-
-    // Recalcular total desde los detalles que quedaron
-    const rows = await db.select<{ subtotal: number }[]>(
-      'SELECT COALESCE(SUM(subtotal), 0) as subtotal FROM venta_detalles WHERE venta_id = $1',
-      [venta_id]
-    );
-    const subtotal = rows[0]?.subtotal ?? 0;
-    const total = Math.max(0, subtotal - descuento);
-
-    await db.execute(
-      'UPDATE ventas SET cliente_id = $1, descuento = $2, total = $3 WHERE id = $4',
-      [cliente_id, descuento, total, venta_id]
-    );
-
-    await db.execute('COMMIT');
-  } catch (err) {
-    try { await db.execute('ROLLBACK'); } catch { /* ignore */ }
-    if (err instanceof ErrorNegocio) throw err;
-    throw new ErrorNegocio('DB_TRANSACTION_ERROR', 'Error actualizando venta', { detalle: err instanceof Error ? err.message : String(err) });
+    await invocarComando<void>('actualizar_venta', {
+      venta: {
+        venta_id,
+        cliente_id,
+        descuento,
+        items: itemsEditados.map((item) => ({
+          id: item.id ?? 0,
+          producto_id: item.producto_id,
+          cantidad_nueva: item.cantidad_nueva,
+          cantidad_anterior: item.cantidad_anterior,
+          precio_unitario: item.precio_unitario,
+        })),
+      },
+    });
+  } catch (error) {
+    throw mapearErrorVenta(error, 'Error actualizando venta');
   }
 }
 

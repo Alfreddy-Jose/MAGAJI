@@ -1,0 +1,93 @@
+name: Build Windows Debug
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-windows-debug:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install frontend dependencies
+        run: npm install
+
+      - name: Download ONNX Runtime
+        shell: pwsh
+        run: |
+          $url = "https://github.com/microsoft/onnxruntime/releases/download/v1.31.0/onnxruntime-win-x64-1.31.0.zip"
+          $zipPath = "src-tauri/target/onnxruntime-oficial/onnxruntime-win-x64-1.31.0.zip"
+          $destDir = "src-tauri/target/onnxruntime-oficial"
+          New-Item -ItemType Directory -Force -Path $destDir | Out-Null
+          Invoke-WebRequest -Uri $url -OutFile $zipPath
+          Expand-Archive -Path $zipPath -DestinationPath $destDir -Force
+
+      - name: Copy VC++ Runtime DLLs for OCR
+        shell: pwsh
+        run: |
+          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+
+          if ([string]::IsNullOrEmpty($vsPath)) {
+            Write-Error "vswhere no encontró Visual Studio con herramientas VC++"
+            exit 1
+          }
+
+          Write-Host "Ruta de Visual Studio: $vsPath"
+
+          $redistRoot = Join-Path $vsPath "VC\Redist\MSVC"
+          if (-not (Test-Path $redistRoot)) {
+            Write-Error "No se encontró $redistRoot"
+            exit 1
+          }
+
+          # Buscar recursivamente todas las carpetas Microsoft.VC*.CRT
+          $crtDirs = Get-ChildItem -Path $redistRoot -Recurse -Directory -Filter "Microsoft.VC*.CRT"
+
+          # Filtrar las que contienen msvcp140.dll (evita copiar carpetas x86 o incompletas)
+          $crtDir = $crtDirs | Where-Object { Test-Path (Join-Path $_.FullName "msvcp140.dll") } | Select-Object -First 1
+
+          if (-not $crtDir) {
+            Write-Error "No se encontró ninguna carpeta Microsoft.VC*.CRT con msvcp140.dll bajo $redistRoot"
+            Write-Host "Carpetas encontradas:"
+            $crtDirs | ForEach-Object { Write-Host "  $($_.FullName)" }
+            exit 1
+          }
+
+          Write-Host "Carpeta CRT encontrada: $($crtDir.FullName)"
+
+          $targetDir = "src-tauri\target\vclibs-ocr"
+          New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
+
+          foreach ($dll in @("msvcp140.dll", "msvcp140_1.dll", "vcruntime140.dll", "vcruntime140_1.dll")) {
+              $src = Join-Path $crtDir.FullName $dll
+              if (Test-Path $src) {
+                  Copy-Item -Path $src -Destination $targetDir -Force
+              } else {
+                  Write-Warning "No existe $src"
+              }
+          }
+
+          Write-Host "Copiado a $targetDir :"
+          Get-ChildItem $targetDir
+
+          
+      - name: Build Tauri app (debug)
+        run: npm run tauri build -- --debug
+
+      - name: Upload installer as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: magaji-windows-debug
+          path: |
+            src-tauri/target/debug/bundle/nsis/*.exe
+            src-tauri/target/debug/bundle/msi/*.msi
+          if-no-files-found: warn

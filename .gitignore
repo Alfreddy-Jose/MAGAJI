@@ -35,7 +35,6 @@ inventario.db
 *.iml
 *.sublime-workspace
 *.sublime-project
-.github/
 .claude/
 CLAUDE.md
 AGENTS.md

@@ -31,17 +31,45 @@ export async function verificarPassword(password: string): Promise<boolean> {
 
 /**
  * Cambia la contraseña del administrador.
- * @returns true si el cambio fue exitoso, false si la contraseña antigua es incorrecta.
+ * @returns true si el cambio fue exitoso, false si la contraseña antigua es incorrecta
+ * o si la nueva contraseña es la contraseña por defecto.
  */
 export async function cambiarPassword(antigua: string, nueva: string): Promise<boolean> {
   const esValida = await verificarPassword(antigua);
   if (!esValida) return false;
   const nuevoHash = await hashPassword(nueva);
+  if (nuevoHash === HASH_DEFAULT) return false;
   localStorage.setItem(STORAGE_KEY, nuevoHash);
   return true;
 }
 
-/** Indica si hay una contraseña personalizada guardada (o se usa la por defecto) */
+/**
+ * Guarda una contraseña personalizada en el primer inicio (tras autenticar con
+ * la contraseña por defecto). Rechaza vacías, cortas o la propia "admin".
+ */
+export async function establecerPasswordPersonalizada(nueva: string): Promise<boolean> {
+  if (!nueva || nueva.length < 4) return false;
+  const nuevoHash = await hashPassword(nueva);
+  if (nuevoHash === HASH_DEFAULT) return false;
+  localStorage.setItem(STORAGE_KEY, nuevoHash);
+  return true;
+}
+
+/** Indica si el texto corresponde a la contraseña por defecto "admin". */
+export function esPasswordPorDefecto(password: string): boolean {
+  return password === 'admin';
+}
+
+/**
+ * Indica si hay una contraseña personalizada guardada.
+ * Un hash guardado igual al de "admin" NO cuenta como personalizado.
+ */
 export function hayPasswordPersonalizado(): boolean {
-  return localStorage.getItem(STORAGE_KEY) !== null;
+  const guardado = localStorage.getItem(STORAGE_KEY);
+  return guardado !== null && guardado !== HASH_DEFAULT;
+}
+
+/** Indica si el administrador aún debe cambiar la contraseña por defecto. */
+export function requiereCambioPassword(): boolean {
+  return !hayPasswordPersonalizado();
 }

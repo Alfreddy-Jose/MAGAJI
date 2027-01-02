@@ -323,14 +323,14 @@ export default function Clientes() {
 
   async function handleEliminarConTodo() {
     if (!modalEliminar.cliente?.id) return;
-    if (!confirm(`¿Confirma eliminar "${modalEliminar.cliente.nombre}" y sus ${modalEliminar.cantidadVentas} venta(s)? Esta acción no se puede deshacer.`)) return;
+    if (!confirm(`¿Confirma eliminar la ficha de "${modalEliminar.cliente.nombre}" y anonimizar sus ${modalEliminar.cantidadVentas} venta(s)? Las ventas se conservarán asociadas a Consumidor Final. Esta acción no se puede deshacer.`)) return;
     try {
       await eliminarClienteConTodo(modalEliminar.cliente.id);
       await cargarClientes();
       if (fundacionActiva?.id != null) await cargarMiembros(fundacionActiva.id);
       cerrarModalEliminar();
-      mostrarAlerta('Cliente y sus ventas han sido eliminados del sistema.', 'info');
-    } catch (e) { mostrarAlerta(mensajeError(e, 'No se pudo eliminar.'), 'error'); }
+      mostrarAlerta('Ficha del cliente eliminada. Sus ventas se conservaron asociadas a Consumidor Final.', 'info');
+    } catch (e) { mostrarAlerta(mensajeError(e, 'No se pudo eliminar el cliente.'), 'error'); }
   }
 
   async function handleEliminarFundacion(f: Fundacion) {
@@ -1038,10 +1038,10 @@ export default function Clientes() {
             {/* Opción 1: Reasignar ventas y eliminar cliente */}
             <div className="border border-slate-200 rounded-xl p-4 mb-4 bg-slate-50">
               <h4 className="font-bold text-slate-800 text-sm mb-1">
-                Opción 1: Conservar ventas y eliminar cliente
+                Opción 1: Reasignar ventas a otro cliente y eliminar ficha
               </h4>
               <p className="text-xs text-slate-500 mb-3">
-                El cliente será eliminado, pero sus ventas permanecerán registradas en el sistema.
+                La ficha del cliente será eliminada y sus ventas permanecerán registradas, asignadas al destino que elijas.
               </p>
 
               <label className="block text-xs font-semibold text-slate-700 mb-1.5">
@@ -1164,19 +1164,19 @@ export default function Clientes() {
               </button>
             </div>
 
-            {/* Opción 2: Eliminar todo */}
-            <div className="border border-red-200 rounded-xl p-4 mb-4 bg-red-50/50">
-              <h4 className="font-bold text-red-700 text-sm mb-1">
-                Opción 2: Eliminar cliente y todas sus ventas
+            {/* Opción 2: Anonimizar (eliminar ficha conservando ventas) */}
+            <div className="border border-amber-200 rounded-xl p-4 mb-4 bg-amber-50/50">
+              <h4 className="font-bold text-amber-800 text-sm mb-1">
+                Opción 2: Eliminar ficha y anonimizar cliente (conservar ventas)
               </h4>
-              <p className="text-xs text-red-600/80 mb-3">
-                Se borrarán permanentemente el cliente y sus {modalEliminar.cantidadVentas} venta(s) asociadas. Esta acción no se puede deshacer.
+              <p className="text-xs text-amber-700/90 mb-3">
+                Se eliminará la ficha del cliente, pero sus {modalEliminar.cantidadVentas} venta(s) se conservarán en el historial y los reportes asociadas a Consumidor Final. No se borrarán ventas ni detalles.
               </p>
               <button
                 onClick={handleEliminarConTodo}
-                className="w-full py-2.5 bg-red-600 text-white text-sm font-bold rounded-lg hover:bg-red-700 transition"
+                className="w-full py-2.5 bg-amber-600 text-white text-sm font-bold rounded-lg hover:bg-amber-700 transition"
               >
-                Eliminar cliente y todas sus ventas
+                Eliminar ficha y conservar ventas
               </button>
             </div>
 

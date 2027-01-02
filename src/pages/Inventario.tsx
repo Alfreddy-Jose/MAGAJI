@@ -67,6 +67,11 @@ export default function Inventario() {
   const [editItems, setEditItems] = useState<ItemEdicionVenta[]>([]);
   const [editBusqueda, setEditBusqueda] = useState('');
 
+  // Modal anular venta
+  const [mostrarModalAnular, setMostrarModalAnular] = useState(false);
+  const [motivoAnulacion, setMotivoAnulacion] = useState('');
+  const [usuarioAnulacion, setUsuarioAnulacion] = useState('Admin');
+
   // Formulario movimiento
   const [formData, setFormData] = useState({ tipo: 'entrada', cantidad: '', motivo: '' });
 
@@ -143,8 +148,14 @@ export default function Inventario() {
     setDetallesVenta(detalles);
   };
 
+  const ventaEstaAnulada = (venta: VentaRow | null) => (venta?.estado ?? 'vigente') === 'anulada';
+
   const abrirEditarVenta = () => {
     if (!ventaSeleccionada) return;
+    if (ventaEstaAnulada(ventaSeleccionada)) {
+      mostrarAlerta('No se puede editar una venta anulada.', 'advertencia');
+      return;
+    }
     setEditDescuento(ventaSeleccionada.descuento ?? 0);
     setEditCliente(clientes.find(c => c.id === ventaSeleccionada.cliente_id) ?? null);
     setEditItems(detallesVenta.map(d => ({ ...d, cantidad_nueva: d.cantidad, cantidad_anterior: d.cantidad })));
@@ -153,6 +164,20 @@ export default function Inventario() {
 
   const handleGuardarEdicion = async () => {
     if (!ventaSeleccionada) return;
+    if (ventaEstaAnulada(ventaSeleccionada)) {
+      mostrarAlerta('No se puede editar una venta anulada.', 'advertencia');
+      return;
+    }
+    const itemsActivos = editItems.filter(i => i.cantidad_nueva > 0);
+    if (itemsActivos.length === 0) {
+      mostrarAlerta('La venta debe conservar al menos un producto. Para anularla usa el botón "Anular".', 'advertencia');
+      return;
+    }
+    const subtotalEditado = itemsActivos.reduce((sum, i) => sum + i.cantidad_nueva * i.precio_unitario, 0);
+    if (!Number.isFinite(editDescuento) || editDescuento < 0 || editDescuento > subtotalEditado + 0.0001) {
+      mostrarAlerta(`El descuento debe estar entre $0 y el subtotal ($${subtotalEditado.toFixed(2)}).`, 'advertencia');
+      return;
+    }
     try {
       await actualizarVenta(
         ventaSeleccionada.id,
@@ -181,11 +206,22 @@ export default function Inventario() {
     }
   };
 
+  const abrirModalAnular = () => {
+    if (!ventaSeleccionada) return;
+    if (ventaEstaAnulada(ventaSeleccionada)) {
+      mostrarAlerta('Esta venta ya fue anulada anteriormente.', 'info');
+      return;
+    }
+    setMotivoAnulacion('');
+    setUsuarioAnulacion('Admin');
+    setMostrarModalAnular(true);
+  };
+
   const handleAnularVenta = async () => {
     if (!ventaSeleccionada) return;
-    if (!confirm(`¿Confirma anular la venta INV-${ventaSeleccionada.id.toString().padStart(6, '0')}? Se restaurará el stock.`)) return;
     try {
-      await anularVenta(ventaSeleccionada.id);
+      await anularVenta(ventaSeleccionada.id, motivoAnulacion.trim(), usuarioAnulacion.trim());
+      setMostrarModalAnular(false);
       setVentaSeleccionada(null);
       setDetallesVenta([]);
       await cargarDatos();
@@ -226,7 +262,7 @@ export default function Inventario() {
     }
   };
 
-  // Guardar PDF → abre selector de formato (tirilla 80mm o factura electrónica)
+  // Guardar PDF → abre selector de formato (tirilla 80mm o comprobante interno no fiscal)
   const abrirSelectorPDF = () => {
     const datos = getDatosFactura();
     if (datos) setPdfDatos(datos);
@@ -403,16 +439,17 @@ export default function Inventario() {
                     <th className="p-4 font-semibold">Cliente</th>
                     <th className="p-4 font-semibold text-right">Descuento</th>
                     <th className="p-4 font-semibold text-right">Total</th>
+                    <th className="p-4 font-semibold text-center">Estado</th>
                     <th className="p-4 font-semibold text-center">Detalle</th>
                   </tr>
                 </thead>
                 <tbody className="text-slate-700 divide-y divide-slate-100">
                   {ventasFiltradas.length === 0 ? (
-                    <tr><td colSpan={6} className="p-8 text-center text-slate-500">No hay ventas registradas.</td></tr>
+                    <tr><td colSpan={7} className="p-8 text-center text-slate-500">No hay ventas registradas.</td></tr>
                   ) : (
                     ventasFiltradas.map(venta => (
-                      <tr key={venta.id} className="hover:bg-slate-50 transition-colors">
-                        <td className="p-4 font-mono font-bold text-slate-700">
+                      <tr key={venta.id} className={`transition-colors ${ventaEstaAnulada(venta) ? 'bg-red-50/40 hover:bg-red-50/70' : 'hover:bg-slate-50'}`}>
+                        <td className={`p-4 font-mono font-bold ${ventaEstaAnulada(venta) ? 'text-slate-400 line-through' : 'text-slate-700'}`}>
                           INV-{venta.id.toString().padStart(6, '0')}
                         </td>
                         <td className="p-4 text-slate-500 font-mono">{formatearFecha(venta.fecha)}</td>
@@ -420,7 +457,14 @@ export default function Inventario() {
                         <td className="p-4 text-right text-pos-primary font-medium">
                           {venta.descuento > 0 ? `-$${venta.descuento.toFixed(2)}` : '—'}
                         </td>
-                        <td className="p-4 text-right font-bold text-slate-800">${venta.total.toFixed(2)}</td>
+                        <td className={`p-4 text-right font-bold ${ventaEstaAnulada(venta) ? 'text-slate-400 line-through' : 'text-slate-800'}`}>${venta.total.toFixed(2)}</td>
+                        <td className="p-4 text-center">
+                          {ventaEstaAnulada(venta) ? (
+                            <span className="inline-flex items-center gap-1 bg-red-100 text-red-700 text-[11px] font-bold px-2 py-0.5 rounded-full uppercase">Anulada</span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 bg-emerald-100 text-emerald-700 text-[11px] font-bold px-2 py-0.5 rounded-full uppercase">Vigente</span>
+                          )}
+                        </td>
                         <td className="p-4 text-center">
                           <button
                             onClick={() => verDetalleVenta(venta)}
@@ -533,7 +577,12 @@ export default function Inventario() {
               <div className="flex items-center gap-3">
                 <div className="bg-slate-100 p-2 rounded text-slate-600"><FileText className="w-5 h-5"/></div>
                 <div>
-                  <h3 className="text-lg font-bold text-slate-800">INV-{ventaSeleccionada.id.toString().padStart(6, '0')}</h3>
+                  <div className="flex items-center gap-2">
+                    <h3 className="text-lg font-bold text-slate-800">INV-{ventaSeleccionada.id.toString().padStart(6, '0')}</h3>
+                    {ventaEstaAnulada(ventaSeleccionada) && (
+                      <span className="bg-red-100 text-red-700 text-[11px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wide">Anulada</span>
+                    )}
+                  </div>
                   <p className="text-xs text-slate-500">{formatearFecha(ventaSeleccionada.fecha)}</p>
                 </div>
               </div>
@@ -546,6 +595,14 @@ export default function Inventario() {
               <p className="text-sm text-slate-500 mb-4">
                 Cliente: <span className="font-semibold text-slate-700">{ventaSeleccionada.cliente_nombre || 'Consumidor Final'}</span>
               </p>
+              {ventaEstaAnulada(ventaSeleccionada) && (
+                <div className="mb-4 p-3 rounded-xl border border-red-200 bg-red-50 text-xs text-red-800 space-y-1">
+                  <p className="font-bold uppercase tracking-wide">Venta anulada — no editable</p>
+                  <p><span className="font-semibold">Fecha de anulación:</span> {ventaSeleccionada.fecha_anulacion ? formatearFecha(ventaSeleccionada.fecha_anulacion) : 'No registrada'}</p>
+                  <p><span className="font-semibold">Motivo:</span> {ventaSeleccionada.motivo_anulacion || 'No especificado'}</p>
+                  <p><span className="font-semibold">Usuario:</span> {ventaSeleccionada.usuario_anulacion || 'Admin'}</p>
+                </div>
+              )}
               <table className="w-full text-left text-sm">
                 <thead className="text-slate-500 border-b border-slate-200">
                   <tr>
@@ -585,12 +642,16 @@ export default function Inventario() {
               <button onClick={abrirSelectorPDF} className="flex-1 flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl border border-pos-primary text-pos-primary font-semibold hover:bg-green-50 transition text-sm">
                 <Download className="w-4 h-4"/> PDF
               </button>
-              <button onClick={abrirEditarVenta} className="flex-1 flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl border border-blue-300 text-blue-600 font-semibold hover:bg-blue-50 transition text-sm">
-                <Edit className="w-4 h-4"/> Editar
-              </button>
-              <button onClick={handleAnularVenta} className="flex-1 flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-red-500 text-white font-semibold hover:bg-red-600 transition text-sm">
-                <AlertTriangle className="w-4 h-4"/> Anular
-              </button>
+              {!ventaEstaAnulada(ventaSeleccionada) && (
+                <>
+                  <button onClick={abrirEditarVenta} className="flex-1 flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl border border-blue-300 text-blue-600 font-semibold hover:bg-blue-50 transition text-sm">
+                    <Edit className="w-4 h-4"/> Editar
+                  </button>
+                  <button onClick={abrirModalAnular} className="flex-1 flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-red-500 text-white font-semibold hover:bg-red-600 transition text-sm">
+                    <AlertTriangle className="w-4 h-4"/> Anular
+                  </button>
+                </>
+              )}
             </div>
           </div>
         </div>
@@ -681,28 +742,28 @@ export default function Inventario() {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {editItems.filter(i => i.cantidad_nueva > 0).map((item, idx) => (
-                        <tr key={idx}>
+                      {editItems.filter(i => i.cantidad_nueva > 0).map((item) => (
+                        <tr key={item.id}>
                           <td className="p-3 font-medium text-slate-700">
                             <div>{item.producto_nombre}</div>
                           </td>
                           <td className="p-3">
                             <div className="flex items-center justify-center gap-2 bg-slate-100 rounded-lg px-2 py-1 w-max mx-auto">
-                              <button onClick={() => setEditItems(prev => prev.map((it, i) => i === idx ? { ...it, cantidad_nueva: Math.max(0, it.cantidad_nueva - 1) } : it))} className="text-slate-400 hover:text-slate-700 font-bold w-4">−</button>
+                              <button onClick={() => setEditItems(prev => prev.map(it => it.id === item.id ? { ...it, cantidad_nueva: Math.max(0, it.cantidad_nueva - 1) } : it))} className="text-slate-400 hover:text-slate-700 font-bold w-4">−</button>
                               <span className="w-8 text-center font-bold">{item.cantidad_nueva}</span>
-                              <button onClick={() => setEditItems(prev => prev.map((it, i) => i === idx ? { ...it, cantidad_nueva: it.cantidad_nueva + 1 } : it))} className="text-slate-400 hover:text-slate-700 font-bold w-4">+</button>
+                              <button onClick={() => setEditItems(prev => prev.map(it => it.id === item.id ? { ...it, cantidad_nueva: it.cantidad_nueva + 1 } : it))} className="text-slate-400 hover:text-slate-700 font-bold w-4">+</button>
                             </div>
                           </td>
                           <td className="p-3 text-right font-medium text-slate-800">${(item.cantidad_nueva * item.precio_unitario).toFixed(2)}</td>
                           <td className="p-3 text-center">
-                            <button onClick={() => setEditItems(prev => prev.map((it, i) => i === idx ? { ...it, cantidad_nueva: 0 } : it))} className="text-red-400 hover:text-red-600 transition">
+                            <button onClick={() => setEditItems(prev => prev.map(it => it.id === item.id ? { ...it, cantidad_nueva: 0 } : it))} className="text-red-400 hover:text-red-600 transition">
                               <Trash2 className="w-4 h-4" />
                             </button>
                           </td>
                         </tr>
                       ))}
                       {editItems.every(i => i.cantidad_nueva === 0) && (
-                        <tr><td colSpan={4} className="p-4 text-center text-slate-400 text-sm">No quedan productos.</td></tr>
+                        <tr><td colSpan={4} className="p-4 text-center text-amber-600 text-sm">No quedan productos. Para anular la venta, cancela y usa el botón "Anular".</td></tr>
                       )}
                     </tbody>
                   </table>
@@ -726,10 +787,11 @@ export default function Inventario() {
               <div>
                 <label className="block text-xs font-medium text-slate-500 mb-2 uppercase tracking-wider">Descuento ($)</label>
                 <input
-                  type="number" min={0} value={editDescuento}
-                  onChange={e => setEditDescuento(Number(e.target.value))}
+                  type="number" min={0} step="0.01" value={editDescuento}
+                  onChange={e => setEditDescuento(e.target.value === '' ? 0 : Number(e.target.value))}
                   className="w-full border border-slate-300 rounded-lg p-2.5 text-sm outline-none focus:border-pos-primary"
                 />
+                <p className="text-[11px] text-slate-400 mt-1">Monto en pesos; no puede superar el subtotal de los productos.</p>
               </div>
 
               {/* Nuevo total */}
@@ -744,6 +806,39 @@ export default function Inventario() {
             <div className="p-5 border-t border-slate-100 flex gap-3 shrink-0">
               <button onClick={() => setMostrarModalEditar(false)} className="flex-1 py-2.5 rounded-xl border border-slate-300 text-slate-700 font-medium hover:bg-slate-50">Cancelar</button>
               <button onClick={handleGuardarEdicion} className="flex-[2] py-2.5 rounded-xl bg-pos-primary text-white font-bold hover:bg-pos-primary-dark transition shadow-md">Guardar Cambios</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── MODAL: CONFIRMAR ANULACIÓN ── */}
+      {mostrarModalAnular && ventaSeleccionada && (
+        <div className="absolute inset-0 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center z-[70] p-4 pos-overlay-in">
+          <div className="bg-white rounded-2xl shadow-xl w-full max-w-sm p-6 pos-modal-panel">
+            <h3 className="text-lg font-bold text-slate-800 mb-1">Anular venta</h3>
+            <p className="text-xs text-slate-500 mb-4">
+              INV-{ventaSeleccionada.id.toString().padStart(6, '0')} se marcará como anulada y se restaurará el stock de sus productos. La venta y sus detalles se conservarán para auditoría.
+            </p>
+            <label className="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-1">Motivo de anulación</label>
+            <input
+              type="text"
+              autoFocus
+              value={motivoAnulacion}
+              onChange={e => setMotivoAnulacion(e.target.value)}
+              placeholder="Ej. error de cobro (opcional)"
+              className="w-full border border-slate-300 rounded-lg p-2.5 text-sm outline-none focus:border-pos-primary mb-3"
+            />
+            <label className="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-1">Usuario</label>
+            <input
+              type="text"
+              value={usuarioAnulacion}
+              onChange={e => setUsuarioAnulacion(e.target.value)}
+              placeholder="Admin"
+              className="w-full border border-slate-300 rounded-lg p-2.5 text-sm outline-none focus:border-pos-primary mb-5"
+            />
+            <div className="flex gap-3">
+              <button onClick={() => setMostrarModalAnular(false)} className="flex-1 py-2.5 rounded-xl border border-slate-300 text-slate-700 font-medium hover:bg-slate-50">Cancelar</button>
+              <button onClick={handleAnularVenta} className="flex-1 py-2.5 rounded-xl bg-red-500 text-white font-bold hover:bg-red-600 transition">Confirmar anulación</button>
             </div>
           </div>
         </div>

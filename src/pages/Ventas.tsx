@@ -39,6 +39,10 @@ export default function Ventas({ carrito, setCarrito, descuento, setDescuento, c
     descuento: number;
     cliente_id: number | null;
     cliente_nombre?: string | null;
+    estado?: string | null;
+    fecha_anulacion?: string | null;
+    motivo_anulacion?: string | null;
+    usuario_anulacion?: string | null;
   }
   interface VentaDetalle {
     id: number;
@@ -92,6 +96,11 @@ export default function Ventas({ carrito, setCarrito, descuento, setDescuento, c
   const [editCliente, setEditCliente] = useState<Cliente | null>(null);
   const [editItems, setEditItems] = useState<EditItem[]>([]); // copia editable de detallesVentaAntigua
   const [editBusqueda, setEditBusqueda] = useState('');
+  const [descuentoModalValor, setDescuentoModalValor] = useState('');
+  const [descuentoModalModo, setDescuentoModalModo] = useState<'monto' | 'porcentaje'>('monto');
+  const [mostrarModalAnular, setMostrarModalAnular] = useState(false);
+  const [motivoAnulacion, setMotivoAnulacion] = useState('');
+  const [usuarioAnulacion, setUsuarioAnulacion] = useState('Admin');
 
   // refs para el escáner y prevención de duplicados
   const scanBufferRef = useRef('');
@@ -317,8 +326,14 @@ export default function Ventas({ carrito, setCarrito, descuento, setDescuento, c
   // --- LÓGICA DE FINALIZAR VENTA ---
   const handleCobrarVenta = async () => {
       if (carrito.length === 0) return;
-      // Descuento saneado: nunca negativo ni mayor al subtotal
-      const descuentoAplicado = Math.min(Math.max(0, descuento), subtotal);
+      if (!Number.isFinite(descuento) || descuento < 0 || descuento > subtotal) {
+          mostrarAlerta(
+              `El descuento ($${(Number.isFinite(descuento) ? descuento : 0).toFixed(2)}) no es válido: debe estar entre $0 y el subtotal ($${subtotal.toFixed(2)}).`,
+              'advertencia'
+          );
+          return;
+      }
+      const descuentoAplicado = descuento;
       const totalFinal = subtotal - descuentoAplicado;
       try {
           await registrarVenta(totalFinal, descuentoAplicado, clienteSeleccionado?.id || null, carrito);
@@ -345,17 +360,40 @@ export default function Ventas({ carrito, setCarrito, descuento, setDescuento, c
       }
   };
 
-  // Valida y cierra el modal de descuento (entrada esperada como porcentaje 0-100)
+  const abrirModalDescuento = () => {
+      setDescuentoModalModo('monto');
+      setDescuentoModalValor(descuento > 0 ? String(Math.round(descuento * 100) / 100) : '');
+      setMostrarModalDescuento(true);
+  };
+
+  // Convierte a monto ($) y valida 0 <= descuento <= subtotal antes de aplicarlo.
   const aplicarDescuento = () => {
-      const parsed = parseFloat(String(descuento));
-      if (!Number.isFinite(parsed) || parsed < 0 || parsed > 100) {
-          mostrarAlerta('Descuento inválido: ingrese un número entre 0 y 100 (porcentaje).', 'error');
+      const texto = descuentoModalValor.trim().replace(',', '.');
+      if (texto === '') {
           setDescuento(0);
           setMostrarModalDescuento(false);
           return;
       }
-      // Interpretar el valor como porcentaje del subtotal
-      const descuentoAplicado = Math.min(subtotal, subtotal * (parsed / 100));
+      const parsed = Number(texto);
+      if (!Number.isFinite(parsed) || parsed < 0) {
+          mostrarAlerta('Descuento inválido: ingrese un número mayor o igual a 0.', 'error');
+          return;
+      }
+      let descuentoAplicado: number;
+      if (descuentoModalModo === 'porcentaje') {
+          if (parsed > 100) {
+              mostrarAlerta('Descuento inválido: el porcentaje debe estar entre 0 y 100.', 'error');
+              return;
+          }
+          descuentoAplicado = Math.round(subtotal * (parsed / 100) * 100) / 100;
+          if (descuentoAplicado > subtotal) descuentoAplicado = subtotal;
+      } else {
+          if (parsed > subtotal) {
+              mostrarAlerta(`Descuento inválido: no puede superar el subtotal actual ($${subtotal.toFixed(2)}).`, 'error');
+              return;
+          }
+          descuentoAplicado = Math.round(parsed * 100) / 100;
+      }
       setDescuento(descuentoAplicado);
       setMostrarModalDescuento(false);
   };
@@ -464,7 +502,7 @@ export default function Ventas({ carrito, setCarrito, descuento, setDescuento, c
       }
   };
 
-  // Guardar PDF → abre selector de formato (tirilla 80mm o factura electrónica)
+  // Guardar PDF → abre selector de formato (tirilla 80mm o comprobante interno no fiscal)
   const abrirSelectorPDF = (datos: DatosFactura | null) => {
       if (datos) setPdfDatos(datos);
   };
@@ -511,11 +549,24 @@ export default function Ventas({ carrito, setCarrito, descuento, setDescuento, c
       }
   };
 
+  const ventaEstaAnulada = (venta: Venta | null) => (venta?.estado ?? 'vigente') === 'anulada';
+
+  const abrirModalAnular = () => {
+      if (!ventaSeleccionada) return;
+      if (ventaEstaAnulada(ventaSeleccionada)) {
+          mostrarAlerta('Esta venta ya fue anulada anteriormente.', 'info');
+          return;
+      }
+      setMotivoAnulacion('');
+      setUsuarioAnulacion('Admin');
+      setMostrarModalAnular(true);
+  };
+
   const handleAnularVenta = async () => {
       if (!ventaSeleccionada) return;
-      if (!confirm(`¿Confirma anular la venta INV-${ventaSeleccionada.id.toString().padStart(6, '0')}? Se restaurará el stock de los productos.`)) return;
       try {
-          await anularVenta(ventaSeleccionada.id);
+          await anularVenta(ventaSeleccionada.id, motivoAnulacion.trim(), usuarioAnulacion.trim());
+          setMostrarModalAnular(false);
           setVentaSeleccionada(null);
           setDetallesVentaAntigua([]);
           const [ventasActualizadas, prods] = await Promise.all([obtenerUltimasVentas(), obtenerProductos()]);
@@ -529,6 +580,10 @@ export default function Ventas({ carrito, setCarrito, descuento, setDescuento, c
 
   const abrirEditarVenta = () => {
       if (!ventaSeleccionada) return;
+      if (ventaEstaAnulada(ventaSeleccionada)) {
+          mostrarAlerta('No se puede editar una venta anulada.', 'advertencia');
+          return;
+      }
       setEditDescuento(ventaSeleccionada.descuento ?? 0);
       const clienteActual = clientesLista.find(c => c.id === ventaSeleccionada.cliente_id) ?? null;
       setEditCliente(clienteActual);
@@ -539,6 +594,20 @@ export default function Ventas({ carrito, setCarrito, descuento, setDescuento, c
 
   const handleGuardarEdicionVenta = async () => {
       if (!ventaSeleccionada) return;
+      if (ventaEstaAnulada(ventaSeleccionada)) {
+          mostrarAlerta('No se puede editar una venta anulada.', 'advertencia');
+          return;
+      }
+      const itemsActivos = editItems.filter(i => i.cantidad_nueva > 0);
+      if (itemsActivos.length === 0) {
+          mostrarAlerta('La venta debe conservar al menos un producto. Para anularla usa el botón "Anular Venta".', 'advertencia');
+          return;
+      }
+      const subtotalEditado = itemsActivos.reduce((s, i) => s + i.cantidad_nueva * i.precio_unitario, 0);
+      if (!Number.isFinite(editDescuento) || editDescuento < 0 || editDescuento > subtotalEditado + 0.0001) {
+          mostrarAlerta(`El descuento debe estar entre $0 y el subtotal ($${subtotalEditado.toFixed(2)}).`, 'advertencia');
+          return;
+      }
       try {
           await actualizarVenta(
               ventaSeleccionada.id,
@@ -738,7 +807,7 @@ export default function Ventas({ carrito, setCarrito, descuento, setDescuento, c
                       className="flex-1 border border-slate-200 rounded-lg px-3 py-2 text-sm text-slate-600 bg-slate-50 outline-none focus:border-pos-primary focus:ring-1 focus:ring-pos-primary"
                   />
                   <button onClick={abrirModalCliente} title="Asignar cliente" className="flex items-center justify-center gap-1.5 px-3 py-2 border border-slate-200 rounded-lg hover:bg-slate-50 text-slate-600 transition text-sm shrink-0"><User className="w-4 h-4"/><span>Cliente</span></button>
-                  <button onClick={() => setMostrarModalDescuento(true)} title="Aplicar descuento" className="flex items-center justify-center gap-1.5 px-3 py-2 border border-slate-200 rounded-lg hover:bg-slate-50 text-slate-600 transition text-sm shrink-0"><Tag className="w-4 h-4"/><span>Desc.</span></button>
+                  <button onClick={abrirModalDescuento} title="Aplicar descuento" className="flex items-center justify-center gap-1.5 px-3 py-2 border border-slate-200 rounded-lg hover:bg-slate-50 text-slate-600 transition text-sm shrink-0"><Tag className="w-4 h-4"/><span>Desc.</span></button>
                   <button
                     disabled={carrito.length === 0}
                     onClick={handleCobrarVenta}
@@ -808,12 +877,16 @@ export default function Ventas({ carrito, setCarrito, descuento, setDescuento, c
                                 className="bg-white border border-slate-100 p-3 rounded-lg hover:border-pos-primary/40 transition cursor-pointer shadow-sm group"
                             >
                                 <div className="flex justify-between items-center mb-1">
-                                    <span className="text-sm font-bold text-slate-700 group-hover:text-pos-primary transition">INV-{venta.id.toString().padStart(6, '0')}</span>
-                                    <span className="text-sm font-bold text-pos-primary-dark">${venta.total.toFixed(2)}</span>
+                                    <span className={`text-sm font-bold group-hover:text-pos-primary transition ${ventaEstaAnulada(venta) ? 'text-slate-400 line-through' : 'text-slate-700'}`}>INV-{venta.id.toString().padStart(6, '0')}</span>
+                                    <span className={`text-sm font-bold ${ventaEstaAnulada(venta) ? 'text-slate-400 line-through' : 'text-pos-primary-dark'}`}>${venta.total.toFixed(2)}</span>
                                 </div>
                                 <div className="flex justify-between items-center text-xs text-slate-500">
                                     <span className="truncate max-w-[120px]">{venta.cliente_nombre || 'Cliente General'}</span>
-                                    <span className="bg-slate-100 px-2 py-0.5 rounded text-[10px]">Ver detalle</span>
+                                    {ventaEstaAnulada(venta) ? (
+                                        <span className="bg-red-100 text-red-700 px-2 py-0.5 rounded text-[10px] font-semibold">Anulada</span>
+                                    ) : (
+                                        <span className="bg-slate-100 px-2 py-0.5 rounded text-[10px]">Ver detalle</span>
+                                    )}
                                 </div>
                             </div>
                         ))
@@ -864,19 +937,44 @@ export default function Ventas({ carrito, setCarrito, descuento, setDescuento, c
         {mostrarModalDescuento && (
             <div className="absolute inset-0 bg-slate-900/40 backdrop-blur-sm flex items-center justify-center z-50 p-4 pos-overlay-in">
                 <div className="bg-white rounded-2xl shadow-xl w-full max-w-sm p-6 pos-modal-panel">
-                    <h3 className="text-lg font-bold text-slate-800 mb-1">Aplicar Descuento ($)</h3>
+                    <h3 className="text-lg font-bold text-slate-800 mb-1">Aplicar Descuento</h3>
                     <p className="text-xs text-slate-400 mb-4">Subtotal actual: ${subtotal.toFixed(2)}</p>
+                    <div className="grid grid-cols-2 gap-2 p-1 bg-slate-100 rounded-xl mb-3">
+                        <button
+                            type="button"
+                            onClick={() => setDescuentoModalModo('monto')}
+                            className={`py-1.5 rounded-lg text-sm font-semibold transition ${descuentoModalModo === 'monto' ? 'bg-white text-pos-primary-dark shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}
+                        >
+                            Monto ($)
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => setDescuentoModalModo('porcentaje')}
+                            className={`py-1.5 rounded-lg text-sm font-semibold transition ${descuentoModalModo === 'porcentaje' ? 'bg-white text-pos-primary-dark shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}
+                        >
+                            Porcentaje (%)
+                        </button>
+                    </div>
                     <input
                         type="number"
                         autoFocus
                         min={0}
-                        max={subtotal}
-                        value={descuento || ''}
-                        onChange={(e) => setDescuento(Math.max(0, Number(e.target.value) || 0))}
+                        max={descuentoModalModo === 'porcentaje' ? 100 : subtotal}
+                        step="0.01"
+                        value={descuentoModalValor}
+                        onChange={(e) => setDescuentoModalValor(e.target.value)}
                         onKeyDown={(e) => { if (e.key === 'Enter') aplicarDescuento(); }}
-                        placeholder="Monto a descontar..."
-                        className="w-full border border-slate-300 rounded-lg p-3 outline-none focus:border-pos-primary text-lg font-bold text-center mb-4"
+                        placeholder={descuentoModalModo === 'porcentaje' ? 'Porcentaje a descontar...' : 'Monto a descontar...'}
+                        className="w-full border border-slate-300 rounded-lg p-3 outline-none focus:border-pos-primary text-lg font-bold text-center"
                     />
+                    {descuentoModalModo === 'porcentaje' && descuentoModalValor.trim() !== '' && (
+                        <p className="text-xs text-slate-500 text-center mt-2">
+                            Equivale a ${(Math.min(subtotal, subtotal * (Number(descuentoModalValor.replace(',', '.')) || 0) / 100)).toFixed(2)}
+                        </p>
+                    )}
+                    <p className="text-[11px] text-slate-400 text-center mt-2 mb-4">
+                        El descuento se guarda como monto en pesos y nunca puede superar el subtotal.
+                    </p>
                     <div className="flex gap-3">
                         <button onClick={() => setMostrarModalDescuento(false)} className="flex-1 py-2.5 rounded-xl border border-slate-300 text-slate-700 font-medium hover:bg-slate-50">Cancelar</button>
                         <button onClick={aplicarDescuento} className="flex-1 py-2.5 rounded-xl bg-pos-primary text-white font-bold hover:bg-pos-primary-dark">Aplicar</button>
@@ -1003,13 +1101,26 @@ export default function Ventas({ carrito, setCarrito, descuento, setDescuento, c
                         <div className="flex items-center gap-3">
                             <div className="bg-slate-100 p-2 rounded text-slate-600"><FileText className="w-5 h-5"/></div>
                             <div>
-                                <h3 className="text-lg font-bold text-slate-800">Venta: INV-{ventaSeleccionada.id.toString().padStart(6, '0')}</h3>
+                                <div className="flex items-center gap-2">
+                                    <h3 className="text-lg font-bold text-slate-800">Venta: INV-{ventaSeleccionada.id.toString().padStart(6, '0')}</h3>
+                                    {ventaEstaAnulada(ventaSeleccionada) && (
+                                        <span className="bg-red-100 text-red-700 text-[11px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wide">Anulada</span>
+                                    )}
+                                </div>
                                 <p className="text-xs text-slate-500">{new Date(ventaSeleccionada.fecha.replace(' ', 'T')).toLocaleString()}</p>
                             </div>
                         </div>
                         <button onClick={() => setVentaSeleccionada(null)} className="text-slate-400 hover:bg-slate-100 p-2 rounded-full"><X className="w-5 h-5" /></button>
                     </div>
                     <div className="p-6 overflow-auto bg-slate-50/50">
+                        {ventaEstaAnulada(ventaSeleccionada) && (
+                            <div className="mb-4 p-3 rounded-xl border border-red-200 bg-red-50 text-xs text-red-800 space-y-1">
+                                <p className="font-bold uppercase tracking-wide">Venta anulada — no editable</p>
+                                <p><span className="font-semibold">Fecha de anulación:</span> {ventaSeleccionada.fecha_anulacion ? new Date(ventaSeleccionada.fecha_anulacion.replace(' ', 'T')).toLocaleString('es-CO') : 'No registrada'}</p>
+                                <p><span className="font-semibold">Motivo:</span> {ventaSeleccionada.motivo_anulacion || 'No especificado'}</p>
+                                <p><span className="font-semibold">Usuario:</span> {ventaSeleccionada.usuario_anulacion || 'Admin'}</p>
+                            </div>
+                        )}
                         <table className="w-full text-left text-sm">
                             <thead className="text-slate-500 border-b border-slate-200">
                                 <tr>
@@ -1052,18 +1163,22 @@ export default function Ventas({ carrito, setCarrito, descuento, setDescuento, c
                         >
                             <Download className="w-4 h-4"/> PDF
                         </button>
-                        <button
-                            onClick={abrirEditarVenta}
-                            className="flex-1 flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border border-blue-300 text-blue-600 font-bold hover:bg-blue-50 transition"
-                        >
-                            <Edit className="w-4 h-4"/> Editar
-                        </button>
-                        <button
-                            onClick={handleAnularVenta}
-                            className="flex-1 flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-red-500 text-white font-bold hover:bg-red-600 transition shadow-md"
-                        >
-                            <AlertTriangle className="w-4 h-4"/> Anular Venta
-                        </button>
+                        {!ventaEstaAnulada(ventaSeleccionada) && (
+                            <>
+                                <button
+                                    onClick={abrirEditarVenta}
+                                    className="flex-1 flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border border-blue-300 text-blue-600 font-bold hover:bg-blue-50 transition"
+                                >
+                                    <Edit className="w-4 h-4"/> Editar
+                                </button>
+                                <button
+                                    onClick={abrirModalAnular}
+                                    className="flex-1 flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-red-500 text-white font-bold hover:bg-red-600 transition shadow-md"
+                                >
+                                    <AlertTriangle className="w-4 h-4"/> Anular Venta
+                                </button>
+                            </>
+                        )}
                     </div>
                 </div>
             </div>
@@ -1162,20 +1277,20 @@ export default function Ventas({ carrito, setCarrito, descuento, setDescuento, c
                                         </tr>
                                     </thead>
                                     <tbody className="divide-y divide-slate-100">
-                                        {editItems.filter(i => i.cantidad_nueva > 0).map((item, idx) => (
-                                            <tr key={idx}>
+                                        {editItems.filter(i => i.cantidad_nueva > 0).map((item) => (
+                                            <tr key={item.id}>
                                                 <td className="p-3 font-medium text-slate-700">
                                                     <div>{item.producto_nombre}</div>
                                                 </td>
                                                 <td className="p-3">
                                                     <div className="flex items-center justify-center gap-2 bg-slate-100 rounded-lg px-2 py-1 w-max mx-auto">
                                                         <button
-                                                            onClick={() => setEditItems(prev => prev.map((it, i) => i === idx ? { ...it, cantidad_nueva: Math.max(0, it.cantidad_nueva - 1) } : it))}
+                                                            onClick={() => setEditItems(prev => prev.map(it => it.id === item.id ? { ...it, cantidad_nueva: Math.max(0, it.cantidad_nueva - 1) } : it))}
                                                             className="text-slate-400 hover:text-slate-700 font-bold w-4"
                                                         >−</button>
                                                         <span className="w-8 text-center font-bold">{item.cantidad_nueva}</span>
                                                         <button
-                                                            onClick={() => setEditItems(prev => prev.map((it, i) => i === idx ? { ...it, cantidad_nueva: it.cantidad_nueva + 1 } : it))}
+                                                            onClick={() => setEditItems(prev => prev.map(it => it.id === item.id ? { ...it, cantidad_nueva: it.cantidad_nueva + 1 } : it))}
                                                             className="text-slate-400 hover:text-slate-700 font-bold w-4"
                                                         >+</button>
                                                     </div>
@@ -1185,7 +1300,7 @@ export default function Ventas({ carrito, setCarrito, descuento, setDescuento, c
                                                 </td>
                                                 <td className="p-3 text-center">
                                                     <button
-                                                        onClick={() => setEditItems(prev => prev.map((it, i) => i === idx ? { ...it, cantidad_nueva: 0 } : it))}
+                                                        onClick={() => setEditItems(prev => prev.map(it => it.id === item.id ? { ...it, cantidad_nueva: 0 } : it))}
                                                         className="text-red-400 hover:text-red-600 transition"
                                                         title="Quitar item"
                                                     >
@@ -1195,7 +1310,7 @@ export default function Ventas({ carrito, setCarrito, descuento, setDescuento, c
                                             </tr>
                                         ))}
                                         {editItems.every(i => i.cantidad_nueva === 0) && (
-                                            <tr><td colSpan={4} className="p-4 text-center text-slate-400 text-sm">No quedan productos. La venta será anulada al guardar.</td></tr>
+                                            <tr><td colSpan={4} className="p-4 text-center text-amber-600 text-sm">No quedan productos. Para anular la venta, cancela y usa el botón "Anular Venta".</td></tr>
                                         )}
                                     </tbody>
                                 </table>
@@ -1226,10 +1341,13 @@ export default function Ventas({ carrito, setCarrito, descuento, setDescuento, c
                             <input
                                 type="number"
                                 min={0}
+                                max={editItems.reduce((s, i) => s + i.cantidad_nueva * i.precio_unitario, 0)}
+                                step="0.01"
                                 value={editDescuento}
-                                onChange={e => setEditDescuento(Number(e.target.value))}
+                                onChange={e => setEditDescuento(e.target.value === '' ? 0 : Number(e.target.value))}
                                 className="w-full border border-slate-300 rounded-lg p-2.5 text-sm outline-none focus:border-pos-primary"
                             />
+                            <p className="text-[11px] text-slate-400 mt-1">Monto en pesos; no puede superar el subtotal de los productos.</p>
                         </div>
 
                         {/* Resumen nuevo total */}
@@ -1254,6 +1372,41 @@ export default function Ventas({ carrito, setCarrito, descuento, setDescuento, c
                         >
                             Guardar Cambios
                         </button>
+                    </div>
+                </div>
+            </div>
+        )}
+
+        {/* ======================================= */}
+        {/* MODAL 6: CONFIRMAR ANULACIÓN            */}
+        {/* ======================================= */}
+        {mostrarModalAnular && ventaSeleccionada && (
+            <div className="absolute inset-0 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center z-[70] p-4 pos-overlay-in">
+                <div className="bg-white rounded-2xl shadow-xl w-full max-w-sm p-6 pos-modal-panel">
+                    <h3 className="text-lg font-bold text-slate-800 mb-1">Anular venta</h3>
+                    <p className="text-xs text-slate-500 mb-4">
+                        INV-{ventaSeleccionada.id.toString().padStart(6, '0')} se marcará como anulada y se restaurará el stock de sus productos. La venta y sus detalles se conservarán para auditoría.
+                    </p>
+                    <label className="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-1">Motivo de anulación</label>
+                    <input
+                        type="text"
+                        autoFocus
+                        value={motivoAnulacion}
+                        onChange={e => setMotivoAnulacion(e.target.value)}
+                        placeholder="Ej. error de cobro (opcional)"
+                        className="w-full border border-slate-300 rounded-lg p-2.5 text-sm outline-none focus:border-pos-primary mb-3"
+                    />
+                    <label className="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-1">Usuario</label>
+                    <input
+                        type="text"
+                        value={usuarioAnulacion}
+                        onChange={e => setUsuarioAnulacion(e.target.value)}
+                        placeholder="Admin"
+                        className="w-full border border-slate-300 rounded-lg p-2.5 text-sm outline-none focus:border-pos-primary mb-5"
+                    />
+                    <div className="flex gap-3">
+                        <button onClick={() => setMostrarModalAnular(false)} className="flex-1 py-2.5 rounded-xl border border-slate-300 text-slate-700 font-medium hover:bg-slate-50">Cancelar</button>
+                        <button onClick={handleAnularVenta} className="flex-1 py-2.5 rounded-xl bg-red-500 text-white font-bold hover:bg-red-600 transition">Confirmar anulación</button>
                     </div>
                 </div>
             </div>

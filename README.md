@@ -78,7 +78,9 @@ MAGAJI **1.2.8** es una versión estable con instalador para Windows x64. Incluy
 - Asignación de cliente o venta a **Consumidor Final**.
 - Cobro en un paso y confirmación inmediata.
 - Historial de últimas ventas con detalle, reimpresión, PDF, edición y anulación.
-- La anulación devuelve automáticamente las unidades al inventario.
+- Anulación con motivo y usuario, auditoría visible y stock restaurado automáticamente.
+- Descuentos en monto o porcentaje (convertidos a monto) validados contra el subtotal.
+- Ventas escritas de forma atómica por el backend Rust: precios, subtotales y total se recalculan desde la base de datos.
 
 ### Inventario y catálogo
 
@@ -106,7 +108,7 @@ MAGAJI **1.2.8** es una versión estable con instalador para Windows x64. Incluy
 - Gestión de fundaciones con código de miembro.
 - Campos personalizados configurables para adaptar el formulario al negocio.
 - Creación rápida de clientes desde el punto de venta.
-- Eliminación con reasignación de ventas para no perder historial.
+- Eliminación con reasignación de ventas o anonimización (la ficha se elimina y las ventas se conservan asociadas a Consumidor Final).
 
 ### Reportes y análisis
 
@@ -121,11 +123,11 @@ MAGAJI **1.2.8** es una versión estable con instalador para Windows x64. Incluy
 - Tirilla térmica ESC/POS para impresoras de 58 mm y 80 mm.
 - Diseño de tirilla totalmente editable: logo, textos, separadores, orden, tamaño, negrita y variables.
 - Reimpresión de ventas históricas.
-- Generación de PDF en dos formatos: tirilla o factura electrónica en carta.
-- Factura electrónica con QR, IVA y CUFE representativo.
+- Generación de PDF en dos formatos: tirilla o **comprobante interno — NO FISCAL** en carta.
+- Comprobante interno con IVA discriminado sobre el subtotal antes del descuento, QR y código de verificación interno.
 - Datos del negocio, NIT/RUC, régimen, resolución y pie de página configurables.
 
-> La factura electrónica de MAGAJI es una representación gráfica para uso operativo. No sustituye los servicios de facturación electrónica certificados ante la DIAN u otra autoridad tributaria.
+> El comprobante interno de MAGAJI es un documento de control operativo y no tiene validez fiscal. No sustituye los servicios de facturación electrónica certificados ante la DIAN u otra autoridad tributaria.
 
 ### Importación inteligente de facturas
 
@@ -141,11 +143,12 @@ El OCR funciona sin conexión. El análisis con IA requiere internet y una clave
 
 ### Respaldos y seguridad
 
-- Respaldos manuales y automáticos de la base de datos.
-- Archivos comprimidos `.db.gz` con rotación por límite de copias.
-- Carpeta de destino local o sincronizada con Google Drive, OneDrive u otro servicio.
+- Respaldos manuales y automáticos de la base de datos, con verificación de integridad (`integrity_check`) y snapshot consistente (`VACUUM INTO`).
+- Archivos comprimidos `.db.gz` (compatibles con `.db`) con rotación por límite de copias.
+- Restauración validada desde la interfaz, con respaldo preventivo automático antes de reemplazar los datos.
+- Carpeta de destino por defecto de la aplicación, o carpeta local sincronizada con Google Drive, OneDrive u otro servicio.
 - Acceso protegido por contraseña con hash SHA-256.
-- Contraseña inicial: `admin` (cámbiala desde **Configuración → Contraseña**).
+- Contraseña inicial: `admin`; en el primer ingreso se obliga a establecer una contraseña nueva antes de entrar.
 - Datos almacenados localmente: no se envía la base de datos a ningún servidor.
 
 ### Configuración a tu medida
@@ -181,7 +184,7 @@ El OCR funciona sin conexión. El análisis con IA requiere internet y una clave
 1. Descarga el instalador más reciente desde [Releases](https://github.com/LasciaStare/MAGAJI/releases).
 2. Ejecuta el instalador NSIS y sigue las instrucciones.
 3. Abre MAGAJI e inicia sesión con la contraseña inicial `admin`.
-4. Cambia la contraseña en **Configuración → Contraseña**.
+4. La primera vez que ingreses con `admin`, la aplicación te pedirá crear una contraseña nueva antes de continuar.
 
 **Requisitos**
 
@@ -232,7 +235,8 @@ El instalador NSIS se genera en `src-tauri/target/release/bundle/nsis/`.
 | `npm run ocr:prepare` | Descarga y verifica los recursos de OCR. |
 | `npm run test:etiquetas` | Ejecuta las pruebas de etiquetas. |
 | `npm run test:facturas` | Ejecuta las pruebas del importador de facturas (requiere Python para SQLite temporal). |
-| `cargo test --release --manifest-path src-tauri/Cargo.toml --lib` | Ejecuta las pruebas del backend Rust. |
+| `cargo check --manifest-path src-tauri/Cargo.toml` | Verifica la compilación del backend Rust. |
+| `cargo test --manifest-path src-tauri/Cargo.toml` | Ejecuta las pruebas del backend Rust (ventas, migraciones, respaldo/restauración). |
 
 ### Arquitectura
 
@@ -243,10 +247,10 @@ flowchart LR
   TAURI --> OCR["RapidOCR local"]
   TAURI --> PRINT["Impresión ESC/POS y TSPL"]
   TAURI --> AI["Google AI Studio · OpenRouter · Groq"]
-  UI --> PDF["PDF y factura electrónica"]
+  UI --> PDF["PDF, tirilla y comprobante interno"]
 ```
 
-La lógica de negocio vive en TypeScript. El backend Rust se encarga de la ventana, los plugins de Tauri, la impresión RAW, el OCR local y la comunicación con los proveedores de IA.
+Las ventas, anulaciones, ediciones, ajustes de inventario, importaciones de factura y respaldos/restauración se ejecutan de forma atómica en Rust sobre SQLite. La interfaz conserva un camino legado en TypeScript para pruebas y desarrollo en navegador.
 
 ### Estructura del proyecto
 
@@ -272,6 +276,7 @@ docs/
   OCR-DISTRIBUCION.md
   MODELOS-IA.md
   CODIGOS_BARRAS.md
+  RESPALDO-RESTAURACION.md
 
 scripts/          Preparación de OCR y pruebas de desarrollo
 ```
@@ -312,6 +317,7 @@ Las pruebas del importador usan una base SQLite temporal y llamadas simuladas a 
 - [Distribución de OCR](docs/OCR-DISTRIBUCION.md)
 - [Selección de modelos de IA](docs/MODELOS-IA.md)
 - [Sistema de códigos de barras](docs/CODIGOS_BARRAS.md)
+- [Runbook de respaldo y restauración](docs/RESPALDO-RESTAURACION.md)
 - [Guía de contribución](CONTRIBUTING.md)
 - [Licencia](LICENSE)
 

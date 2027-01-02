@@ -2,7 +2,7 @@
 //  Generación de facturas — Sistema POS Inventario
 //  Dos formatos:
 //   • 'ticket'      → Tirilla 80mm para impresora térmica (3nStar RPT005, ESC/POS)
-//   • 'electronica' → Representación gráfica de factura electrónica (carta, con QR + CUFE + IVA)
+//   • 'electronica' → Comprobante interno no fiscal en carta (QR/código de verificación + IVA)
 // ============================================================
 
 import { mostrarAlerta } from './alertGlobal';
@@ -289,15 +289,18 @@ function escapeHtml(s: string): string {
   return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));
 }
 
-/** Descompone un total que YA incluye IVA en base gravable + IVA. */
-function discriminarIVA(total: number, porcentaje: number) {
-  if (porcentaje <= 0) return { base: total, iva: 0 };
-  const base = total / (1 + porcentaje / 100);
-  return { base, iva: total - base };
+/** Descompone un monto que YA incluye IVA en base gravable + IVA. */
+function discriminarIVA(montoConIva: number, porcentaje: number) {
+  if (porcentaje <= 0) return { base: montoConIva, iva: 0 };
+  const base = montoConIva / (1 + porcentaje / 100);
+  return { base, iva: montoConIva - base };
 }
 
-/** Calcula un CUFE (Código Único de Factura Electrónica) representativo vía SHA-256. */
-async function calcularCUFE(datos: DatosFactura, config: ConfigNegocio): Promise<string> {
+/**
+ * Calcula una huella de verificación interna (SHA-256) para el comprobante.
+ * Es solo un control interno y no tiene validez fiscal.
+ */
+async function calcularHuellaComprobante(datos: DatosFactura, config: ConfigNegocio): Promise<string> {
   const base = [
     config.nit,
     datos.folio ?? '',
@@ -424,11 +427,11 @@ ${cuerpo}
   </body></html>`;
 }
 
-// ── Factura electrónica (carta) en HTML, para impresión opcional ──
+// ── Comprobante interno no fiscal (carta) en HTML, para impresión opcional ──
 async function buildElectronicaHTML(datos: DatosFactura, config: ConfigNegocio): Promise<string> {
-  const cufe = await calcularCUFE(datos, config);
-  const { base, iva } = discriminarIVA(datos.total, config.ivaPorcentaje);
-  const qrTexto = `NumFac:${datos.folio ?? ''}|NitFac:${config.nit}|DocAdq:${datos.clienteDoc ?? ''}|ValTot:${datos.total.toFixed(2)}|CUFE:${cufe}`;
+  const huella = await calcularHuellaComprobante(datos, config);
+  const { base, iva } = discriminarIVA(datos.subtotal, config.ivaPorcentaje);
+  const qrTexto = `Comprobante:${datos.folio ?? ''}|NIT:${config.nit}|DocAdq:${datos.clienteDoc ?? ''}|ValTot:${datos.total.toFixed(2)}|CodVer:${huella}`;
   const qr = await generarQR(qrTexto);
 
   const filas = datos.items.map((item, idx) => `
@@ -440,7 +443,7 @@ async function buildElectronicaHTML(datos: DatosFactura, config: ConfigNegocio):
       <td class="r"><strong>${fmt(item.subtotal)}</strong></td>
     </tr>`).join('');
 
-  return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Factura Electrónica</title>
+  return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Comprobante interno — No fiscal</title>
   <style>
     @page { size: letter; margin: 14mm; }
     * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -463,8 +466,8 @@ async function buildElectronicaHTML(datos: DatosFactura, config: ConfigNegocio):
     .trow { display: flex; justify-content: space-between; padding: 8px 14px; font-size: 12px; border-bottom: 1px solid #e2e8f0; }
     .trow.fin { background: #ecfdf5; font-size: 15px; font-weight: bold; color: #059669; border-bottom: none; }
     .pago { margin-top: 14px; font-size: 12px; color: #475569; }
-    .cufe { margin-top: 18px; border-top: 1px solid #e2e8f0; padding-top: 10px; font-size: 9px; color: #64748b; word-break: break-all; }
-    .cufe b { color: #1e293b; }
+    .verificacion { margin-top: 18px; border-top: 1px solid #e2e8f0; padding-top: 10px; font-size: 9px; color: #64748b; word-break: break-all; }
+    .verificacion b { color: #1e293b; }
     .foot { margin-top: 14px; text-align: center; font-size: 10px; color: #94a3b8; }
   </style></head><body>
     <div class="top">
@@ -477,7 +480,7 @@ async function buildElectronicaHTML(datos: DatosFactura, config: ConfigNegocio):
         <p>${escapeHtml(config.regimen)}</p>
       </div>
       <div class="doc">
-        <span class="badge">FACTURA ELECTRÓNICA DE VENTA</span>
+        <span class="badge">COMPROBANTE INTERNO — NO FISCAL</span>
         ${datos.folio ? `<div class="folio">No. ${escapeHtml(datos.folio)}</div>` : ''}
         <div><img class="qr" src="${qr}" alt="QR"></div>
       </div>
@@ -498,8 +501,8 @@ async function buildElectronicaHTML(datos: DatosFactura, config: ConfigNegocio):
       ${datos.descuento > 0 ? `<div class="trow"><span>Descuento</span><span>-${fmt(datos.descuento)}</span></div>` : ''}
       <div class="trow fin"><span>Total a Pagar</span><span>${fmt(datos.total)}</span></div>
     </div></div>
-    <div class="cufe"><b>CUFE:</b> ${cufe}</div>
-    <div class="foot">Representación gráfica de factura electrónica · Generado por Magaji</div>
+    <div class="verificacion"><b>Código de verificación interno (no fiscal):</b> ${huella}</div>
+    <div class="foot">COMPROBANTE INTERNO — NO FISCAL · Generado por Magaji</div>
   </body></html>`;
 }
 
@@ -652,14 +655,14 @@ function renderTicket(doc: import('jspdf').jsPDF, datos: DatosFactura, config: C
   return y;
 }
 
-// ── PDF factura electrónica (carta) ──
+// ── PDF comprobante interno no fiscal (carta) ──
 async function pdfElectronica(datos: DatosFactura, config: ConfigNegocio) {
   const { jsPDF } = await import('jspdf');
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'letter' });
 
-  const cufe = await calcularCUFE(datos, config);
-  const { base, iva } = discriminarIVA(datos.total, config.ivaPorcentaje);
-  const qrTexto = `NumFac:${datos.folio ?? ''}|NitFac:${config.nit}|DocAdq:${datos.clienteDoc ?? ''}|ValTot:${datos.total.toFixed(2)}|CUFE:${cufe}`;
+  const huella = await calcularHuellaComprobante(datos, config);
+  const { base, iva } = discriminarIVA(datos.subtotal, config.ivaPorcentaje);
+  const qrTexto = `Comprobante:${datos.folio ?? ''}|NIT:${config.nit}|DocAdq:${datos.clienteDoc ?? ''}|ValTot:${datos.total.toFixed(2)}|CodVer:${huella}`;
   const qr = await generarQR(qrTexto);
 
   const PW = doc.internal.pageSize.getWidth();   // ~215.9mm carta
@@ -693,7 +696,7 @@ async function pdfElectronica(datos: DatosFactura, config: ConfigNegocio) {
   doc.setTextColor(5, 150, 105);
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(9);
-  doc.text('FACTURA ELECTRÓNICA DE VENTA', PW - margen - 31, y + 5.8, { align: 'center' });
+  doc.text('COMPROBANTE INTERNO — NO FISCAL', PW - margen - 31, y + 5.8, { align: 'center' });
   if (datos.folio) {
     doc.setFontSize(12);
     doc.text(`No. ${datos.folio}`, PW - margen, y + 16, { align: 'right' });
@@ -790,28 +793,28 @@ async function pdfElectronica(datos: DatosFactura, config: ConfigNegocio) {
   if (datos.descuento > 0) trow('Descuento', `-${fmt(datos.descuento)}`);
   trow('Total a Pagar', fmt(datos.total), true);
 
-  // CUFE + pie
+  // Código de verificación interno + pie no fiscal
   const PH = doc.internal.pageSize.getHeight();
   doc.setDrawColor(226, 232, 240);
   doc.line(margen, PH - 24, margen + ancho, PH - 24);
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(7.5);
   doc.setTextColor(30, 41, 59);
-  doc.text('CUFE:', margen, PH - 19);
+  doc.text('Código de verificación interno (no fiscal):', margen, PH - 19);
   doc.setFont('helvetica', 'normal');
   doc.setTextColor(100, 116, 139);
-  doc.splitTextToSize(cufe, ancho - 14).forEach((l: string, i: number) => {
-    doc.text(l, margen + 14, PH - 19 + i * 3.4);
+  doc.splitTextToSize(huella, ancho - 58).forEach((l: string, i: number) => {
+    doc.text(l, margen + 54, PH - 19 + i * 3.4);
   });
   doc.setFontSize(8);
   doc.setTextColor(148, 163, 184);
-  doc.text('Representación gráfica de factura electrónica · Generado por Magaji', PW / 2, PH - 8, { align: 'center' });
+  doc.text('COMPROBANTE INTERNO — NO FISCAL · Generado por Magaji', PW / 2, PH - 8, { align: 'center' });
 
   await entregarPDF(doc, nombreArchivo(datos, 'electronica'));
 }
 
 function nombreArchivo(datos: DatosFactura, formato: FormatoFactura): string {
-  const sufijo = formato === 'electronica' ? 'factura-electronica' : 'tirilla';
+  const sufijo = formato === 'electronica' ? 'comprobante-interno' : 'tirilla';
   const base = datos.folio ? datos.folio.replace(/[^\w-]/g, '') : `venta-${Date.now()}`;
   return `${base}_${sufijo}.pdf`;
 }

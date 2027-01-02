@@ -9,8 +9,8 @@ import { probarConexionIA } from '../services/facturaIA';
 import SelectorModeloIA from '../components/SelectorModeloIA';
 import {
   type ConfigRespaldo, type InfoRespaldo,
-  obtenerConfigRespaldo, guardarConfigRespaldo,
-  crearRespaldo, elegirCarpeta, listarRespaldos, eliminarRespaldo,
+  obtenerConfigRespaldo, guardarConfigRespaldo, inicializarRespaldo,
+  crearRespaldo, elegirCarpeta, listarRespaldos, eliminarRespaldo, restaurarRespaldo,
 } from '../services/backup';
 import {
   obtenerConfigNegocio,
@@ -26,7 +26,7 @@ import {
   type DatosFactura,
   type FormatoFactura,
 } from '../utils/factura';
-import { cambiarPassword, hayPasswordPersonalizado } from '../utils/auth';
+import { cambiarPassword, hayPasswordPersonalizado, esPasswordPorDefecto } from '../utils/auth';
 import { listarImpresoras, imprimirPruebaTermica } from '../utils/escpos';
 import SelectorFormatoFactura from '../components/SelectorFormatoFactura';
 import PreviewTirilla from '../components/PreviewTirilla';
@@ -104,6 +104,7 @@ export default function Configuracion() {
   const [creandoRespaldo, setCreandoRespaldo] = useState(false);
   const [mensajeRespaldo, setMensajeRespaldo] = useState<{ ok: boolean; texto: string } | null>(null);
   const [respaldos, setRespaldos] = useState<InfoRespaldo[]>([]);
+  const [restaurandoRuta, setRestaurandoRuta] = useState<string | null>(null);
 
   // ── Estado del tab de Contraseña ──
   const [passAntigua, setPassAntigua] = useState('');
@@ -131,10 +132,19 @@ export default function Configuracion() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Asegura carpeta por defecto al abrir Configuración (si aún no se inicializó).
+  useEffect(() => {
+    inicializarRespaldo()
+      .then(cfg => setConfigRespaldo(prev => (prev.carpeta === cfg.carpeta ? prev : cfg)))
+      .catch(() => { /* el error se mostrará al intentar crear/respaldar */ });
+  }, []);
+
   // Carga lista de respaldos al entrar al tab o cambiar la carpeta
   useEffect(() => {
     if (tab !== 'respaldo' || !configRespaldo.carpeta) { setRespaldos([]); return; }
-    listarRespaldos(configRespaldo.carpeta).then(setRespaldos);
+    listarRespaldos(configRespaldo.carpeta).then(setRespaldos).catch(err => {
+      setMensajeRespaldo({ ok: false, texto: err instanceof Error ? err.message : 'No se pudo leer la carpeta de respaldos.' });
+    });
   }, [tab, configRespaldo.carpeta]);
 
   // ── Helpers del tab Respaldos ──
@@ -181,6 +191,33 @@ export default function Configuracion() {
       setRespaldos(prev => prev.filter(x => x.nombre !== r.nombre));
     } catch (e) {
       alert('Error al eliminar: ' + (e instanceof Error ? e.message : e));
+    }
+  };
+
+  const handleRestaurarRespaldo = async (r: InfoRespaldo) => {
+    if (!window.confirm(
+      `¿Restaurar la base de datos desde "${r.nombre}"?\n\n` +
+      'Se validará la integridad del respaldo y se reemplazarán los datos actuales. ' +
+      'Antes de restaurar se creará automáticamente un respaldo del estado actual.'
+    )) return;
+    setRestaurandoRuta(r.ruta);
+    setMensajeRespaldo(null);
+    try {
+      const respaldoPrevio = await restaurarRespaldo(r.ruta);
+      setMensajeRespaldo({
+        ok: true,
+        texto: `Base restaurada. Respaldo previo: ${respaldoPrevio}. Recargando la aplicación…`,
+      });
+      window.alert(
+        `Base de datos restaurada correctamente.\n\n` +
+        `Se creó un respaldo del estado anterior: ${respaldoPrevio}\n\n` +
+        'La aplicación se recargará para mostrar los datos restaurados.'
+      );
+      window.location.reload();
+    } catch (e) {
+      setMensajeRespaldo({ ok: false, texto: e instanceof Error ? e.message : 'Error al restaurar el respaldo.' });
+    } finally {
+      setRestaurandoRuta(null);
     }
   };
 
@@ -747,8 +784,9 @@ export default function Configuracion() {
             <div className="mt-3 flex items-start gap-2 p-3 bg-blue-50 rounded-lg border border-blue-100">
               <Info className="w-4 h-4 text-blue-500 mt-0.5 shrink-0" />
               <p className="text-xs text-blue-700">
-                Para sincronizar con la nube, elige una carpeta dentro de <strong>Google Drive</strong> o <strong>OneDrive</strong>.
-                Los respaldos se subirán solos cuando haya internet.
+                Los respaldos son archivos locales <strong>.db.gz</strong> verificados con <em>integrity_check</em>.
+                Puedes elegir una carpeta sincronizada por <strong>Google Drive</strong> o <strong>OneDrive</strong>;
+                la aplicación no sube datos por su cuenta, tu cliente de sincronización se encarga de copiarlos.
               </p>
             </div>
           </div>
@@ -768,7 +806,7 @@ export default function Configuracion() {
                     <option key={n} value={n}>{n} respaldos</option>
                   ))}
                 </select>
-                <p className="text-xs text-slate-400 mt-1">Los más antiguos se eliminan automáticamente.</p>
+                <p className="text-xs text-slate-400 mt-1">Los más antiguos (incluidos respaldos previos a restauración) se eliminan automáticamente.</p>
               </div>
               <div>
                 <label className="block text-xs text-slate-500 mb-1">Frecuencia automática</label>
@@ -862,14 +900,31 @@ export default function Configuracion() {
                     <div key={r.nombre} className="flex items-center px-5 py-3 gap-3 hover:bg-slate-50 transition">
                       <Archive className="w-4 h-4 text-slate-400 shrink-0" />
                       <div className="flex-1 min-w-0">
-                        <p className="text-sm font-mono text-slate-700 truncate">{r.nombre}</p>
+                        <div className="flex items-center gap-2">
+                          <p className="text-sm font-mono text-slate-700 truncate">{r.nombre}</p>
+                          {r.nombre.includes('pre-restauracion') && (
+                            <span className="shrink-0 text-[10px] font-bold uppercase tracking-wide bg-amber-100 text-amber-700 px-1.5 py-0.5 rounded">Previo a restauración</span>
+                          )}
+                        </div>
                         <p className="text-xs text-slate-400">
                           {r.fecha.toLocaleString('es-CO')} · {formatTamano(r.tamanoBytes)}
                         </p>
                       </div>
                       <button
+                        onClick={() => handleRestaurarRespaldo(r)}
+                        disabled={restaurandoRuta !== null}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold text-blue-600 hover:bg-blue-50 border border-blue-200 transition disabled:opacity-50 disabled:cursor-not-allowed"
+                        title="Restaurar la base de datos desde este respaldo"
+                      >
+                        {restaurandoRuta === r.ruta
+                          ? <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          : <RotateCcw className="w-3.5 h-3.5" />}
+                        Restaurar
+                      </button>
+                      <button
                         onClick={() => handleEliminarRespaldo(r)}
-                        className="p-1.5 rounded-lg text-slate-300 hover:text-red-500 hover:bg-red-50 transition"
+                        disabled={restaurandoRuta !== null}
+                        className="p-1.5 rounded-lg text-slate-300 hover:text-red-500 hover:bg-red-50 transition disabled:opacity-50 disabled:cursor-not-allowed"
                         title="Eliminar este respaldo"
                       >
                         <Trash2 className="w-4 h-4" />
@@ -903,7 +958,7 @@ export default function Configuracion() {
               <div className="mx-6 mt-5 flex items-start gap-2 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2.5">
                 <Info className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
                 <p className="text-xs text-amber-700">
-                  Estás usando la contraseña por defecto: <span className="font-bold font-mono">admin</span>. Te recomendamos cambiarla.
+                  Estás usando la contraseña por defecto: <span className="font-bold font-mono">admin</span>. Debes cambiarla para continuar usando el sistema de forma segura.
                 </p>
               </div>
             )}
@@ -953,6 +1008,9 @@ export default function Configuracion() {
                     {mostrarPassNueva ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                   </button>
                 </div>
+                {esPasswordPorDefecto(passNueva) && (
+                  <p className="text-xs text-red-500 mt-1">La nueva contraseña no puede ser "admin".</p>
+                )}
               </div>
 
               {/* Confirmar contraseña */}
@@ -1002,8 +1060,12 @@ export default function Configuracion() {
 
               {/* Botón */}
               <button
-                disabled={cambiandoPass || !passAntigua || !passNueva || passNueva !== passConfirmar || passNueva.length < 4}
+                disabled={cambiandoPass || !passAntigua || !passNueva || passNueva !== passConfirmar || passNueva.length < 4 || esPasswordPorDefecto(passNueva)}
                 onClick={async () => {
+                  if (esPasswordPorDefecto(passNueva)) {
+                    setMensajePass({ ok: false, texto: 'La nueva contraseña no puede ser la contraseña por defecto (admin).' });
+                    return;
+                  }
                   setCambiandoPass(true);
                   setMensajePass(null);
                   try {

@@ -1,6 +1,6 @@
 import { useEffect, useState, useCallback } from 'react';
 import { initDB } from './database/db';
-import { verificarRespaldoAutomatico } from './services/backup';
+import { inicializarRespaldo, verificarRespaldoAutomatico } from './services/backup';
 import { BrowserRouter, Routes, Route, useLocation } from 'react-router-dom';
 import { Sidebar } from './components/Sidebar';
 import Ventas from './pages/Ventas';
@@ -51,7 +51,8 @@ function App() {
   useEffect(() => {
     initDB()
       .then(async () => {
-        verificarRespaldoAutomatico();
+        await inicializarRespaldo();
+        await verificarRespaldoAutomatico();
       })
       .catch(console.error);
   }, []);

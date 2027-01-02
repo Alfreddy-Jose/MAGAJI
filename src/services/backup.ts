@@ -3,6 +3,25 @@ import { readFile, writeFile, remove, readDir, stat } from '@tauri-apps/plugin-f
 import { open as dialogOpen } from '@tauri-apps/plugin-dialog';
 import { getDbConnection } from '../database/db';
 
+// ─── Detección de entorno Tauri ────────────────────────────────────────────────
+
+function esEntornoTauri(): boolean {
+  return typeof window !== 'undefined' &&
+    ('__TAURI_INTERNALS__' in window || '__TAURI__' in window);
+}
+
+async function invocarComando<T>(comando: string, args: Record<string, unknown> = {}): Promise<T> {
+  const { invoke } = await import('@tauri-apps/api/core');
+  return invoke<T>(comando, args);
+}
+
+function normalizarError(error: unknown, fallback: string): Error {
+  const raw = error instanceof Error ? error.message : typeof error === 'string' ? error : String(error);
+  const m = /^([A-Z][A-Z0-9_]*):\s*([\s\S]*)$/.exec(raw.trim());
+  const texto = m ? m[2].trim() : raw.trim();
+  return new Error(texto || fallback);
+}
+
 // ─── Config ───────────────────────────────────────────────────────────────────
 
 export interface ConfigRespaldo {
@@ -33,6 +52,40 @@ export function guardarConfigRespaldo(config: ConfigRespaldo): void {
   localStorage.setItem(CLAVE_STORAGE, JSON.stringify(config));
 }
 
+/** Carpeta de respaldos por defecto (config de la app en Tauri). */
+export async function obtenerCarpetaPorDefecto(): Promise<string | null> {
+  if (esEntornoTauri()) {
+    try {
+      return await invocarComando<string>('ruta_respaldo_por_defecto');
+    } catch (error) {
+      throw normalizarError(error, 'No se pudo resolver la carpeta de respaldos por defecto.');
+    }
+  }
+  try {
+    const base = await appDataDir();
+    return await join(base, 'respaldos');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Inicializa la configuración de respaldos: si no hay carpeta elegida, usa la
+ * carpeta por defecto de la aplicación. El respaldo automático queda activo
+ * por defecto (cada 24 h) una vez que existe carpeta.
+ */
+export async function inicializarRespaldo(): Promise<ConfigRespaldo> {
+  let config = obtenerConfigRespaldo();
+  if (!config.carpeta) {
+    const carpeta = await obtenerCarpetaPorDefecto();
+    if (carpeta) {
+      config = { ...config, carpeta };
+      guardarConfigRespaldo(config);
+    }
+  }
+  return config;
+}
+
 // ─── Selección de carpeta ────────────────────────────────────────────────────
 
 export async function elegirCarpeta(): Promise<string | null> {
@@ -56,6 +109,20 @@ async function comprimirGzip(datos: Uint8Array): Promise<Uint8Array> {
 // ─── Crear respaldo ───────────────────────────────────────────────────────────
 
 export async function crearRespaldo(config: ConfigRespaldo): Promise<string> {
+  if (esEntornoTauri()) {
+    try {
+      const nombre = await invocarComando<string>('crear_respaldo_bd', {
+        carpeta: config.carpeta || '',
+        limite: config.limite,
+      });
+      guardarConfigRespaldo({ ...config, ultimoRespaldo: new Date().toISOString() });
+      return nombre;
+    } catch (error) {
+      throw normalizarError(error, 'No se pudo crear el respaldo.');
+    }
+  }
+
+  // Fallback legado (navegador / tests sin Tauri).
   if (!config.carpeta) throw new Error('No hay carpeta de respaldo configurada.');
 
   const appDir = await appDataDir();
@@ -97,7 +164,7 @@ export async function crearRespaldo(config: ConfigRespaldo): Promise<string> {
 async function podarRespaldos(carpeta: string, limite: number): Promise<void> {
   const entries = await readDir(carpeta);
   const backups = entries
-    .filter(e => e.isFile && e.name?.startsWith('inventario-') && e.name.endsWith('.db.gz'))
+    .filter(e => e.isFile && e.name && esNombreRespaldo(e.name))
     .map(e => e.name!)
     .sort(); // nombre ISO → orden cronológico natural
 
@@ -118,10 +185,27 @@ export interface InfoRespaldo {
 
 export async function listarRespaldos(carpeta: string): Promise<InfoRespaldo[]> {
   if (!carpeta) return [];
+  if (esEntornoTauri()) {
+    try {
+      const lista = await invocarComando<{ nombre: string; ruta: string; fecha: number; tamano_bytes: number }[]>(
+        'listar_respaldos_bd',
+        { carpeta }
+      );
+      return lista.map(r => ({
+        nombre: r.nombre,
+        ruta: r.ruta,
+        fecha: new Date(r.fecha || Date.now()),
+        tamanoBytes: r.tamano_bytes,
+      }));
+    } catch (error) {
+      throw normalizarError(error, 'No se pudo listar los respaldos.');
+    }
+  }
+  // Fallback legado (navegador / tests sin Tauri).
   try {
     const entries = await readDir(carpeta);
     const backups = entries.filter(
-      e => e.isFile && e.name?.startsWith('inventario-') && e.name.endsWith('.db.gz')
+      e => e.isFile && e.name && esNombreRespaldo(e.name)
     );
 
     const resultado: InfoRespaldo[] = [];
@@ -139,15 +223,44 @@ export async function listarRespaldos(carpeta: string): Promise<InfoRespaldo[]> 
   }
 }
 
+function esNombreRespaldo(nombre: string): boolean {
+  return /^inventario-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}.*\.db(?:\.gz)?$/i.test(nombre);
+}
+
 function parseFechaDesdeNombre(nombre: string): Date | null {
-  // "inventario-2026-06-16T14-30-00.db.gz" → Date
-  const m = nombre.match(/inventario-(\d{4}-\d{2}-\d{2}T\d{2})-(\d{2})-(\d{2})\.db\.gz/);
+  // "inventario-2026-06-16T14-30-00.db.gz" o
+  // "inventario-2026-06-16T14-30-00-pre-restauracion.db.gz" → Date
+  const m = nombre.match(/^inventario-(\d{4}-\d{2}-\d{2}T\d{2})-(\d{2})-(\d{2})/);
   if (!m) return null;
   return new Date(`${m[1]}:${m[2]}:${m[3]}`);
 }
 
 export async function eliminarRespaldo(ruta: string): Promise<void> {
+  if (esEntornoTauri()) {
+    try {
+      await invocarComando<void>('eliminar_respaldo_bd', { ruta });
+      return;
+    } catch (error) {
+      throw normalizarError(error, 'No se pudo eliminar el respaldo.');
+    }
+  }
+  // Fallback legado (navegador / tests sin Tauri).
   await remove(ruta);
+}
+
+/**
+ * Restaura la base de datos activa desde un respaldo validado. Rust crea antes
+ * un respaldo preventivo del estado actual y devuelve su nombre de archivo.
+ */
+export async function restaurarRespaldo(ruta: string): Promise<string> {
+  if (!esEntornoTauri()) {
+    throw new Error('Restaurar la base de datos solo está disponible en la aplicación de escritorio.');
+  }
+  try {
+    return await invocarComando<string>('restaurar_respaldo', { ruta });
+  } catch (error) {
+    throw normalizarError(error, 'No se pudo restaurar el respaldo.');
+  }
 }
 
 // ─── Respaldo automático ──────────────────────────────────────────────────────
@@ -160,7 +273,12 @@ export function respaldoEsNecesario(config: ConfigRespaldo): boolean {
 }
 
 export async function verificarRespaldoAutomatico(): Promise<void> {
-  const config = obtenerConfigRespaldo();
+  let config = obtenerConfigRespaldo();
+  try {
+    config = await inicializarRespaldo();
+  } catch (err) {
+    console.error('[Respaldo] No se pudo inicializar la carpeta de respaldos:', err);
+  }
   console.info('[Respaldo] Verificando necesidad de respaldo automático...', {
     carpeta: config.carpeta || '(no configurada)',
     intervaloHoras: config.intervaloHoras,

@@ -13,7 +13,7 @@ interface SelectorFormatoFacturaProps {
 /**
  * Modal reutilizable para elegir el formato de la factura:
  *  • Tirilla POS 80mm (impresora térmica)
- *  • Factura electrónica (carta, con QR + CUFE + IVA)
+ *  • Comprobante interno — NO FISCAL (carta, con IVA discriminado y código de verificación)
  */
 export default function SelectorFormatoFactura({
   onSelect,
@@ -50,7 +50,7 @@ export default function SelectorFormatoFactura({
             </div>
           </button>
 
-          {/* Factura electrónica */}
+          {/* Comprobante interno no fiscal */}
           <button
             onClick={() => onSelect('electronica')}
             className="flex items-start gap-4 p-4 rounded-xl border-2 border-slate-200 hover:border-pos-primary hover:bg-green-50 transition text-left group"
@@ -59,9 +59,9 @@ export default function SelectorFormatoFactura({
               <FileText className="w-7 h-7" />
             </div>
             <div>
-              <p className="font-bold text-slate-800">Factura Electrónica (Carta)</p>
+              <p className="font-bold text-slate-800">Comprobante interno — NO FISCAL (Carta)</p>
               <p className="text-xs text-slate-500 mt-0.5">
-                IVA discriminado, código QR y CUFE. Representación gráfica.
+                Documento de control interno con IVA discriminado y código de verificación. No es un documento fiscal válido.
               </p>
             </div>
           </button>

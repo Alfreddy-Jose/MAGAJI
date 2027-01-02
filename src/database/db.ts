@@ -1,6 +1,12 @@
 import Database from '@tauri-apps/plugin-sql';
 import { erroresFila, nombreMayusculas, type FilaFactura } from '../utils/importacionFactura';
 
+/** Indica si la app corre dentro del WebView de Tauri (no en Node/browser dev). */
+function esEntornoTauri(): boolean {
+  return typeof window !== 'undefined' &&
+    ('__TAURI_INTERNALS__' in window || '__TAURI__' in window);
+}
+
 // ============================================================
 //  Errores de negocio + helpers de validación
 // ============================================================
@@ -138,6 +144,23 @@ export async function getDbConnection() {
 
 // Función maestra para crear las tablas al arrancar la app
 export async function initDB() {
+  if (esEntornoTauri()) {
+    // El esquema lo gestiona el migrador Rust (PRAGMA user_version).
+    // Solo verificamos que la versión sea la esperada.
+    try {
+      const db = await getDbConnection();
+      const version = await db.select<{ user_version: number }[]>('PRAGMA user_version');
+      if ((version[0]?.user_version ?? 0) < 1) {
+        console.warn('Esquema no migrado por Rust; se esperaba user_version >= 1.');
+      }
+      return true;
+    } catch (error) {
+      console.error('Error verificando user_version:', error);
+      return false;
+    }
+  }
+
+  // Fallback Node/browser sin Tauri: crea y migra el esquema localmente.
   try {
     const db = await getDbConnection();
 
@@ -176,6 +199,10 @@ export async function initDB() {
         total REAL NOT NULL,
         descuento REAL DEFAULT 0,
         cliente_id INTEGER,
+        estado TEXT DEFAULT 'vigente',
+        fecha_anulacion TEXT,
+        motivo_anulacion TEXT,
+        usuario_anulacion TEXT,
         FOREIGN KEY (cliente_id) REFERENCES clientes(id)
       );
     `);
@@ -222,12 +249,26 @@ export async function initDB() {
       );
     `);
 
-    // Migraciones: agregar columnas nuevas a tablas existentes (falla silenciosamente si ya existen)
-    try { await db.execute('ALTER TABLE productos ADD COLUMN nombre_etiqueta TEXT'); } catch { /* ya existe */ }
-    try { await db.execute("ALTER TABLE clientes ADD COLUMN tipo TEXT DEFAULT 'normal'"); } catch { /* ya existe */ }
-    try { await db.execute("ALTER TABLE clientes ADD COLUMN datos_extra TEXT DEFAULT '{}'"); } catch { /* ya existe */ }
-    try { await db.execute('ALTER TABLE clientes ADD COLUMN fundacion_id INTEGER'); } catch { /* ya existe */ }
-    try { await db.execute('ALTER TABLE clientes ADD COLUMN codigo_miembro TEXT'); } catch { /* ya existe */ }
+    // Migraciones explícitas: solo agrega columnas faltantes (consulta real a
+    // PRAGMA table_info, sin ocultar errores con try/catch silenciosos).
+    const columnasFaltantes: [string, string, string][] = [
+      ['productos', 'nombre_etiqueta', 'TEXT'],
+      ['clientes', 'tipo', "TEXT DEFAULT 'normal'"],
+      ['clientes', 'datos_extra', "TEXT DEFAULT '{}'"],
+      ['clientes', 'fundacion_id', 'INTEGER'],
+      ['clientes', 'codigo_miembro', 'TEXT'],
+      ['ventas', 'estado', "TEXT DEFAULT 'vigente'"],
+      ['ventas', 'fecha_anulacion', 'TEXT'],
+      ['ventas', 'motivo_anulacion', 'TEXT'],
+      ['ventas', 'usuario_anulacion', 'TEXT'],
+    ];
+    for (const [tabla, columna, definicion] of columnasFaltantes) {
+      const info = await db.select<{ name: string }[]>(`PRAGMA table_info(${tabla})`);
+      if (!info.some(c => c.name.toLowerCase() === columna.toLowerCase())) {
+        await db.execute(`ALTER TABLE ${tabla} ADD COLUMN ${columna} ${definicion}`);
+      }
+    }
+    await db.execute("UPDATE ventas SET estado = 'vigente' WHERE estado IS NULL OR TRIM(estado) = ''");
 
     return true;
   } catch (error) {
@@ -290,6 +331,10 @@ export interface VentaRow {
   descuento: number;
   cliente_id: number | null;
   cliente_nombre?: string | null;
+  estado?: string | null;
+  fecha_anulacion?: string | null;
+  motivo_anulacion?: string | null;
+  usuario_anulacion?: string | null;
 }
 
 /** Línea de detalle de una venta (incluye nombre del producto). */
@@ -358,8 +403,17 @@ async function sanearProducto(p: Producto, productoIdExcluir?: number): Promise<
 
 // Función para INSERTAR un producto nuevo
 export async function crearProducto(producto: Producto) {
-  const db = await getDbConnection();
   const p = await sanearProducto(producto);
+  if (esEntornoTauri()) {
+    try {
+      const id = await invocarComando<number>('crear_producto', { producto: p });
+      return { lastInsertId: id, rowsAffected: 1 };
+    } catch (error) {
+      throw mapearErrorVenta(error, 'No se pudo crear el producto.');
+    }
+  }
+  // Fallback legado (tests Node / navegador sin Tauri).
+  const db = await getDbConnection();
   const result = await db.execute(
     `INSERT INTO productos (codigo_barras, nombre, nombre_etiqueta, categoria, precio_compra, precio_venta, stock, stock_minimo)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
@@ -414,8 +468,17 @@ export async function buscarProductoPorCodigo(codigo: string): Promise<Producto 
 
 // Función para ACTUALIZAR un producto existente
 export async function actualizarProducto(id: number, producto: Producto) {
-  const db = await getDbConnection();
   const p = await sanearProducto(producto, id);
+  if (esEntornoTauri()) {
+    try {
+      await invocarComando<void>('actualizar_producto', { id, producto: p });
+      return { lastInsertId: 0, rowsAffected: 1 };
+    } catch (error) {
+      throw mapearErrorVenta(error, 'No se pudo actualizar el producto.');
+    }
+  }
+  // Fallback legado (tests Node / navegador sin Tauri).
+  const db = await getDbConnection();
 
   // Detectar si el stock cambió para registrar el movimiento correspondiente
   const rows = await db.select<{ stock: number }[]>('SELECT stock FROM productos WHERE id = $1', [id]);
@@ -452,6 +515,15 @@ export async function actualizarProducto(id: number, producto: Producto) {
 
 // Función para ELIMINAR un producto de la base de datos
 export async function eliminarProducto(id: number) {
+  if (esEntornoTauri()) {
+    try {
+      await invocarComando<void>('eliminar_producto', { id });
+      return { lastInsertId: 0, rowsAffected: 1 };
+    } catch (error) {
+      throw mapearErrorVenta(error, 'No se pudo eliminar el producto.');
+    }
+  }
+  // Fallback legado (tests Node / navegador sin Tauri).
   const db = await getDbConnection();
 
   // Verificar si el producto tiene ventas registradas (no se puede eliminar)
@@ -590,6 +662,15 @@ export async function contarVentasCliente(id: number): Promise<number> {
 
 /** Reasigna las ventas del cliente a otro (o a NULL = Consumidor Final) y luego lo elimina. */
 export async function eliminarClienteReasignando(id: number, nuevoClienteId: number | null = null) {
+  if (esEntornoTauri()) {
+    try {
+      await invocarComando<void>('eliminar_cliente_reasignando', { id, nuevoClienteId });
+      return { lastInsertId: 0, rowsAffected: 1 };
+    } catch (error) {
+      throw mapearErrorVenta(error, 'No se pudo eliminar/reasignar el cliente.');
+    }
+  }
+  // Fallback legado (tests Node / navegador sin Tauri).
   const db = await getDbConnection();
   if (nuevoClienteId !== null) {
     await db.execute('UPDATE ventas SET cliente_id = $1 WHERE cliente_id = $2', [nuevoClienteId, id]);
@@ -599,18 +680,12 @@ export async function eliminarClienteReasignando(id: number, nuevoClienteId: num
   return await db.execute('DELETE FROM clientes WHERE id = $1', [id]);
 }
 
-/** Elimina el cliente y TODAS sus ventas (y los detalles de esas ventas) en cascada. */
+/**
+ * Anonimiza el cliente: elimina su ficha pero conserva todas sus ventas
+ * (quedan asociadas a Consumidor Final). Ya no borra ventas ni detalles.
+ */
 export async function eliminarClienteConTodo(id: number) {
-  const db = await getDbConnection();
-  // Obtener IDs de ventas del cliente
-  const ventasDelCliente = await db.select<{ id: number }[]>(
-    'SELECT id FROM ventas WHERE cliente_id = $1', [id]
-  );
-  for (const v of ventasDelCliente) {
-    await db.execute('DELETE FROM venta_detalles WHERE venta_id = $1', [v.id]);
-  }
-  await db.execute('DELETE FROM ventas WHERE cliente_id = $1', [id]);
-  return await db.execute('DELETE FROM clientes WHERE id = $1', [id]);
+  return await eliminarClienteReasignando(id, null);
 }
 
 export async function eliminarCliente(id: number) {
@@ -684,12 +759,16 @@ export async function eliminarFundacion(id: number) {
   return await db.execute('DELETE FROM fundaciones WHERE id = $1', [id]);
 }
 
-async function generarCodigoMiembro(fundacion_id: number, nombreFundacion: string): Promise<string> {
-  const db = await getDbConnection();
-  const sinAcentos = Array.from(nombreFundacion.toUpperCase().normalize('NFD'))
+function prefijoMiembro(nombreFundacion: string): string {
+  const sinAcentos = Array.from((nombreFundacion ?? '').toUpperCase().normalize('NFD'))
     .filter(ch => ch.charCodeAt(0) < 768)
     .join('');
-  const prefijo = sinAcentos.replace(/[^A-Z0-9]/g, '').slice(0, 4) || 'MBR';
+  return sinAcentos.replace(/[^A-Z0-9]/g, '').slice(0, 4) || 'MBR';
+}
+
+async function generarCodigoMiembro(fundacion_id: number, nombreFundacion: string): Promise<string> {
+  const db = await getDbConnection();
+  const prefijo = prefijoMiembro(nombreFundacion);
   const rows = await db.select<{ total: number }[]>(
     'SELECT COUNT(*) as total FROM clientes WHERE fundacion_id = $1', [fundacion_id]
   );
@@ -698,8 +777,21 @@ async function generarCodigoMiembro(fundacion_id: number, nombreFundacion: strin
 }
 
 export async function crearMiembro(cliente: Cliente, fundacion_id: number, nombreFundacion: string) {
-  const db = await getDbConnection();
   const c = sanearCliente(cliente);
+  if (esEntornoTauri()) {
+    try {
+      const id = await invocarComando<number>('crear_miembro', {
+        cliente: c,
+        fundacionId: fundacion_id,
+        prefijo: prefijoMiembro(nombreFundacion),
+      });
+      return { lastInsertId: id, rowsAffected: 1 };
+    } catch (error) {
+      throw mapearErrorVenta(error, 'No se pudo crear el miembro.');
+    }
+  }
+  // Fallback legado (tests Node / navegador sin Tauri).
+  const db = await getDbConnection();
   const codigo_miembro = await generarCodigoMiembro(fundacion_id, nombreFundacion);
   return await db.execute(
     `INSERT INTO clientes (nombre, documento, telefono, correo, direccion, notas, tipo, datos_extra, fundacion_id, codigo_miembro)
@@ -724,7 +816,9 @@ export async function obtenerReportes(): Promise<ReportesData> {
   const db = await getDbConnection();
   
   // 1. KPIs (Indicadores Rápidos)
-  const ventasRes = await db.select<{total: number}[]>('SELECT COALESCE(SUM(total), 0) as total FROM ventas');
+  const ventasRes = await db.select<{total: number}[]>(
+    "SELECT COALESCE(SUM(total), 0) as total FROM ventas WHERE COALESCE(estado, 'vigente') = 'vigente'"
+  );
   const invRes = await db.select<{total: number}[]>('SELECT COALESCE(SUM(stock * precio_compra), 0) as total FROM productos');
   const critRes = await db.select<{total: number}[]>('SELECT COUNT(*) as total FROM productos WHERE stock <= stock_minimo');
   
@@ -753,6 +847,7 @@ export async function obtenerReportes(): Promise<ReportesData> {
   const ventasLinea = await db.select<{mes: string, ventas: number}[]>(`
     SELECT strftime('%m-%Y', fecha) as mes, COALESCE(SUM(total), 0) as ventas 
     FROM ventas 
+    WHERE COALESCE(estado, 'vigente') = 'vigente'
     GROUP BY mes 
     ORDER BY fecha ASC 
     LIMIT 6
@@ -775,8 +870,6 @@ export async function obtenerReportes(): Promise<ReportesData> {
 // ==========================================
 
 export async function registrarMovimiento(producto_id: number, tipo: string, cantidad: number, motivo: string) {
-  const db = await getDbConnection();
-
   // ── Validaciones ──
   if (tipo !== 'entrada' && tipo !== 'salida') {
     throw new ErrorNegocio('TIPO_INVALIDO', 'El tipo de movimiento debe ser entrada o salida.');
@@ -786,6 +879,22 @@ export async function registrarMovimiento(producto_id: number, tipo: string, can
     throw new ErrorNegocio('CANTIDAD_INVALIDA', 'La cantidad debe ser un número entero mayor a 0.');
   }
 
+  if (esEntornoTauri()) {
+    try {
+      await invocarComando<void>('registrar_movimiento', {
+        productoId: producto_id,
+        tipo,
+        cantidad: cant,
+        motivo,
+      });
+      return;
+    } catch (error) {
+      throw mapearErrorVenta(error, 'No se pudo registrar el movimiento de inventario.');
+    }
+  }
+
+  // Fallback legado (tests Node / navegador sin Tauri).
+  const db = await getDbConnection();
   const rows = await db.select<{ stock: number; nombre: string }[]>(
     'SELECT stock, nombre FROM productos WHERE id = $1', [producto_id]
   );
@@ -860,6 +969,18 @@ function mapearErrorVenta(error: unknown, mensajeBase: string): ErrorNegocio {
     : typeof error === 'string'
       ? error
       : String(error);
+  if (/UNIQUE constraint failed:\s*productos\.codigo_barras/i.test(raw)) {
+    return new ErrorNegocio('CODIGO_DUPLICADO', 'Ya existe un producto con ese código de barras.', { detalle: raw });
+  }
+  if (/UNIQUE constraint failed:\s*clientes\.documento/i.test(raw)) {
+    return new ErrorNegocio('DOCUMENTO_DUPLICADO', 'Ya existe un cliente con ese documento.', { detalle: raw });
+  }
+  if (/UNIQUE constraint failed:\s*fundaciones\.nombre/i.test(raw)) {
+    return new ErrorNegocio('FUNDACION_DUPLICADA', 'Ya existe una fundación con ese nombre.', { detalle: raw });
+  }
+  if (/UNIQUE constraint failed/i.test(raw)) {
+    return new ErrorNegocio('REGISTRO_DUPLICADO', 'Ese registro ya existe (dato duplicado).', { detalle: raw });
+  }
   const coincidencia = /^([A-Z][A-Z0-9_]*):\s*([\s\S]*)$/.exec(raw.trim());
   if (coincidencia) {
     const [, code, mensaje] = coincidencia;
@@ -874,13 +995,20 @@ function mapearErrorVenta(error: unknown, mensajeBase: string): ErrorNegocio {
 
 // Registrar una venta completa (Cabecera, Detalles y Descuento de Stock)
 export async function registrarVenta(total: number, descuento: number, cliente_id: number | null, carrito: ItemCarritoVenta[]) {
+  // Sin fallback JS: la atomicidad de ventas requiere una única transacción
+  // rusqlite. El antiguo BEGIN/COMMIT por el pool de tauri-plugin-sql no era
+  // atómico, así que fuera de Tauri devolvemos un error claro (dev/tests Node).
+  if (!esEntornoTauri()) {
+    throw new ErrorNegocio('TAURI_REQUERIDO', 'Las ventas requieren el runtime de Tauri.');
+  }
   // ── Validaciones previas baratas (el stock se valida dentro de la transacción Rust) ──
   if (!Array.isArray(carrito) || carrito.length === 0) {
     throw new ErrorNegocio('CARRITO_VACIO', 'No hay productos en el carrito.');
   }
-  if (!Number.isFinite(total) || total < 0) {
-    throw new ErrorNegocio('TOTAL_INVALIDO', 'El total de la venta no es válido.');
+  if (!Number.isFinite(descuento) || descuento < 0) {
+    throw new ErrorNegocio('DESCUENTO_INVALIDO', 'El descuento debe ser un número mayor o igual a 0.');
   }
+  void total; // El total autoritativo se recalcula en Rust desde la base de datos.
 
   const items = carrito.map((item) => {
     const id = item?.producto?.id;
@@ -900,7 +1028,7 @@ export async function registrarVenta(total: number, descuento: number, cliente_i
     return await invocarComando<number>('registrar_venta', {
       venta: {
         total,
-        descuento: Math.max(0, descuento) || 0,
+        descuento,
         cliente_id,
         items,
       },
@@ -945,9 +1073,16 @@ export async function obtenerDetallesDeVenta(venta_id: number): Promise<DetalleV
 }
 
 // Anular una venta: elimina registros y restaura el stock
-export async function anularVenta(venta_id: number) {
+export async function anularVenta(venta_id: number, motivo?: string, usuario?: string) {
+  if (!esEntornoTauri()) {
+    throw new ErrorNegocio('TAURI_REQUERIDO', 'Las ventas requieren el runtime de Tauri.');
+  }
   try {
-    await invocarComando<void>('anular_venta', { ventaId: venta_id });
+    await invocarComando<void>('anular_venta', {
+      ventaId: venta_id,
+      motivo: motivo ?? null,
+      usuario: usuario ?? null,
+    });
   } catch (error) {
     throw mapearErrorVenta(error, 'Error anulando venta');
   }
@@ -960,12 +1095,18 @@ export async function actualizarVenta(
   descuento: number,
   itemsEditados: { id: number; producto_id: number; cantidad_nueva: number; cantidad_anterior: number; precio_unitario: number }[]
 ) {
+  if (!esEntornoTauri()) {
+    throw new ErrorNegocio('TAURI_REQUERIDO', 'Las ventas requieren el runtime de Tauri.');
+  }
   try {
     await invocarComando<void>('actualizar_venta', {
       venta: {
         venta_id,
         cliente_id,
         descuento,
+        // `cantidad_anterior` y `precio_unitario` se envían por compatibilidad
+        // con la firma pública; Rust los ignora y lee los valores autoritativos
+        // de la base de datos.
         items: itemsEditados.map((item) => ({
           id: item.id ?? 0,
           producto_id: item.producto_id,
@@ -988,7 +1129,8 @@ export async function obtenerVentasVsCompras(desde: string, hasta: string) {
   const ventas = await db.select<{fecha: string, total: number}[]>(`
     SELECT date(fecha) as fecha, SUM(total) as total
     FROM ventas
-    WHERE date(fecha) >= date($1) AND date(fecha) <= date($2)
+    WHERE COALESCE(estado, 'vigente') = 'vigente'
+      AND date(fecha) >= date($1) AND date(fecha) <= date($2)
     GROUP BY date(fecha)
     ORDER BY date(fecha) ASC
   `, [desde, hasta]);
@@ -1026,6 +1168,26 @@ export async function obtenerProgresoFactura(claves: string[]): Promise<{ clave:
 
 /** Progreso durable por fila: una escritura interrumpida nunca se reintenta a ciegas. */
 export async function importarFilaFactura(fila: FilaFactura): Promise<number> {
+  if (esEntornoTauri()) {
+    try {
+      return await invocarComando<number>('importar_fila_factura', {
+        fila: {
+          clave: fila.clave,
+          producto_id: fila.producto_id,
+          nombre: fila.nombre,
+          nombre_etiqueta: fila.nombre_etiqueta,
+          codigo_barras: fila.codigo_barras,
+          categoria: fila.categoria,
+          precio_compra: fila.precio_compra,
+          precio_venta: fila.precio_venta,
+          cantidad: fila.cantidad,
+        },
+      });
+    } catch (error) {
+      throw mapearErrorVenta(error, 'No se pudo importar la fila de factura.');
+    }
+  }
+  // Fallback legado (tests Node / navegador sin Tauri).
   const db = await prepararImportacionesFactura();
   const progreso = await db.select<{ estado: string; producto_id: number | null }[]>(
     'SELECT estado, producto_id FROM importaciones_factura WHERE clave = $1', [fila.clave]

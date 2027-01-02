@@ -68,7 +68,19 @@ pub fn run() {
             facturas_ia::analizar_factura_ocr_ia,
             db::registrar_venta,
             db::anular_venta,
-            db::actualizar_venta
+            db::actualizar_venta,
+            db::crear_producto,
+            db::actualizar_producto,
+            db::eliminar_producto,
+            db::registrar_movimiento,
+            db::eliminar_cliente_reasignando,
+            db::crear_miembro,
+            db::importar_fila_factura,
+            db::ruta_respaldo_por_defecto,
+            db::crear_respaldo_bd,
+            db::restaurar_respaldo,
+            db::listar_respaldos_bd,
+            db::eliminar_respaldo_bd
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
